@@ -50,6 +50,7 @@ const PASS_TO_CLIENT: &[&str] = &[
     "etag",
     "cache-control",
     "expires",
+    "x-user",
 ];
 
 /// The OpenTunnel profile and route names. Both are stable, so the public URL is the same across restarts.
