@@ -1,0 +1,5 @@
+{
+  "secret": "proteus-example-secret",
+  "payload": "{\"u\":\"https://example.com/clip.mp4\",\"m\":\"GET\",\"exp\":4102444800}",
+  "capability": "eyJ1IjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9jbGlwLm1wNCIsIm0iOiJHRVQiLCJleHAiOjQxMDI0NDQ4MDB9.ZYM0OcTJh9uMD33qB_HqlHD3q0_QYNHjcsp8-Dn4Rl8"
+}
