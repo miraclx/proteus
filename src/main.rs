@@ -44,6 +44,7 @@ const PASS_TO_TARGET: &[&str] = &[
 const PASS_TO_CLIENT: &[&str] = &[
     "content-type",
     "content-length",
+    "content-encoding",
     "content-range",
     "accept-ranges",
     "last-modified",
@@ -178,6 +179,13 @@ fn secret_path() -> eyre::Result<PathBuf> {
     Ok(base.join("proteus").join("secret"))
 }
 
+/// Host and path only: never the query string (signed media URLs carry credentials there) or the capability.
+fn target_label(target: &url::Url) -> String {
+    let host = target.host_str().unwrap_or("");
+    let port = target.port().map(|p| format!(":{p}")).unwrap_or_default();
+    format!("{host}{port}{}", target.path())
+}
+
 /// Open the capability, enforce the signed method, then fetch and stream the target.
 async fn relay(
     State(cfg): State<Arc<Config>>,
@@ -188,9 +196,13 @@ async fn relay(
 ) -> Response {
     let cap = match open(&cfg.secret, &cap) {
         Ok(cap) => cap,
-        Err(denied) => return (denied.status(), denied.to_string()).into_response(),
+        Err(denied) => {
+            tracing::warn!(%method, reason = %denied, "relay refused");
+            return (denied.status(), denied.to_string()).into_response();
+        }
     };
     if !cap.methods.contains(&method) {
+        tracing::warn!(%method, target = %target_label(&cap.target), "relay refused: method not allowed");
         let allow = cap
             .methods
             .iter()
@@ -203,7 +215,16 @@ async fn relay(
         }
         return (StatusCode::METHOD_NOT_ALLOWED, out, "method not allowed").into_response();
     }
-    forward(&cfg.client, cap, method, headers, body).await
+    let started = std::time::Instant::now();
+    let response = forward(&cfg.client, cap.clone(), method.clone(), headers, body).await;
+    tracing::info!(
+        %method,
+        target = %target_label(&cap.target),
+        status = response.status().as_u16(),
+        ms = started.elapsed().as_millis() as u64,
+        "relay"
+    );
+    response
 }
 
 /// Fetch the capability's target and stream the response back, forwarding Range and (for body methods) the body.
@@ -222,7 +243,12 @@ async fn forward(
     for (name, value) in &cap.headers {
         req = req.header(name, value);
     }
+    // The signed headers win when the caller's HTTP client adds its own (for example fetch's text/plain
+    // content-type on a string body). Forwarding both lets the upstream see a value the signature did not cover.
     for name in PASS_TO_TARGET {
+        if cap.headers.keys().any(|signed| signed.eq_ignore_ascii_case(name)) {
+            continue;
+        }
         if let Some(value) = headers.get(*name) {
             req = req.header(*name, value);
         }
@@ -255,6 +281,7 @@ async fn forward(
 }
 
 /// A verified capability: fetch this target, with these headers, by one of these methods.
+#[derive(Clone)]
 struct Capability {
     target: url::Url,
     methods: HashSet<Method>,
