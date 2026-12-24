@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 #[cfg(test)]
 mod main_tests;
 
-/// Request headers forwarded to the target, and response headers forwarded back to the client.
+/// Request headers forwarded to the target. The signer's own headers ride in the capability.
 const PASS_TO_TARGET: &[&str] = &[
     "range",
     "if-range",
@@ -41,17 +41,20 @@ const PASS_TO_TARGET: &[&str] = &[
     "content-type",
     "content-length",
 ];
-const PASS_TO_CLIENT: &[&str] = &[
-    "content-type",
-    "content-length",
-    "content-encoding",
-    "content-range",
-    "accept-ranges",
-    "last-modified",
-    "etag",
-    "cache-control",
-    "expires",
-    "x-user",
+/// Response headers never passed back: hop-by-hop ones (they describe the node's own connection to the target),
+/// `set-cookie` (cookies would land on the relay's shared host for every target) and `alt-svc` (it would point the
+/// client at a protocol the relay does not serve). Every other header the target sent reaches the client.
+const HELD_FROM_CLIENT: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "set-cookie",
+    "alt-svc",
 ];
 
 /// The OpenTunnel profile and route names. Both are stable, so the public URL is the same across restarts.
@@ -246,7 +249,11 @@ async fn forward(
     // The signed headers win when the caller's HTTP client adds its own (for example fetch's text/plain
     // content-type on a string body). Forwarding both lets the upstream see a value the signature did not cover.
     for name in PASS_TO_TARGET {
-        if cap.headers.keys().any(|signed| signed.eq_ignore_ascii_case(name)) {
+        if cap
+            .headers
+            .keys()
+            .any(|signed| signed.eq_ignore_ascii_case(name))
+        {
             continue;
         }
         if let Some(value) = headers.get(*name) {
@@ -267,9 +274,9 @@ async fn forward(
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut out = HeaderMap::new();
-    for name in PASS_TO_CLIENT {
-        if let Some(value) = upstream.headers().get(*name) {
-            out.insert(HeaderName::from_static(name), value.clone());
+    for (name, value) in upstream.headers() {
+        if !HELD_FROM_CLIENT.contains(&name.as_str()) {
+            out.append(name.clone(), value.clone());
         }
     }
     out.entry(HeaderName::from_static("accept-ranges"))
