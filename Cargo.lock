@@ -1079,6 +1079,7 @@ dependencies = [
  "eyre",
  "getrandom 0.4.4",
  "hmac",
+ "http-body-util",
  "opentunnel",
  "reqwest 0.12.28",
  "serde",

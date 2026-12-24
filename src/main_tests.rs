@@ -1,10 +1,11 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
+use sha2::Digest as _;
 
 use super::*;
 
-/// Sign a payload the way the hub does, so the tests exercise the real verify path.
+/// Sign a payload the way a signer does, so the tests exercise the real verify path.
 fn mint(secret: &[u8], json: &str) -> String {
     let body = URL_SAFE_NO_PAD.encode(json.as_bytes());
     let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).unwrap();
@@ -13,77 +14,176 @@ fn mint(secret: &[u8], json: &str) -> String {
     format!("{body}.{sig}")
 }
 
+/// The `b` value for a body: base64url, no padding, of its SHA-256.
+fn body_hash(body: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(body))
+}
+
+fn sha256(body: &[u8]) -> [u8; 32] {
+    sha2::Sha256::digest(body).as_slice().try_into().unwrap()
+}
+
+fn denied(secret: &[u8], link: &str) -> Denied {
+    match open(secret, link) {
+        Ok(_) => panic!("the link opened"),
+        Err(denied) => denied,
+    }
+}
+
 #[test]
-fn a_valid_capability_opens() {
-    let secret = b"secret";
-    let cap = mint(secret, r#"{"u":"https://example.com/a","exp":99999999999}"#);
+fn a_valid_link_opens() {
+    let link = mint(
+        b"secret",
+        r#"{"u":"https://example.com/a","exp":99999999999}"#,
+    );
     assert_eq!(
-        open(secret, &cap).unwrap().target.as_str(),
+        open(b"secret", &link).unwrap().target.as_str(),
         "https://example.com/a"
     );
 }
 
 #[test]
 fn a_tampered_signature_is_refused() {
-    let secret = b"secret";
-    let cap = mint(secret, r#"{"u":"https://example.com/a"}"#);
-    let bad = if cap.ends_with('A') {
-        format!("{}B", &cap[..cap.len() - 1])
+    let link = mint(b"secret", r#"{"u":"https://example.com/a"}"#);
+    let bad = if link.ends_with('A') {
+        format!("{}B", &link[..link.len() - 1])
     } else {
-        format!("{}A", &cap[..cap.len() - 1])
+        format!("{}A", &link[..link.len() - 1])
     };
-    assert!(matches!(open(secret, &bad), Err(Denied::BadSignature)));
+    assert_eq!(denied(b"secret", &bad), Denied::BadSignature);
 }
 
 #[test]
-fn a_capability_signed_with_another_secret_is_refused() {
-    let cap = mint(b"secret", r#"{"u":"https://example.com/a"}"#);
-    assert!(matches!(open(b"other", &cap), Err(Denied::BadSignature)));
+fn a_tampered_body_is_refused() {
+    let link = mint(b"secret", r#"{"u":"https://example.com/a"}"#);
+    let (_, sig) = link.rsplit_once('.').unwrap();
+    let other = URL_SAFE_NO_PAD.encode(r#"{"u":"https://example.com/b"}"#);
+    assert_eq!(
+        denied(b"secret", &format!("{other}.{sig}")),
+        Denied::BadSignature
+    );
 }
 
 #[test]
-fn an_expired_capability_is_refused() {
-    let secret = b"secret";
-    let cap = mint(secret, r#"{"u":"https://example.com/a","exp":1}"#);
-    assert!(matches!(open(secret, &cap), Err(Denied::Expired)));
+fn a_link_signed_with_another_secret_is_refused() {
+    let link = mint(b"secret", r#"{"u":"https://example.com/a"}"#);
+    assert_eq!(denied(b"other", &link), Denied::BadSignature);
 }
 
 #[test]
-fn a_capability_with_no_dot_is_malformed() {
-    assert!(matches!(open(b"secret", "nodot"), Err(Denied::Malformed)));
+fn an_expired_link_is_refused() {
+    let link = mint(b"secret", r#"{"u":"https://example.com/a","exp":1}"#);
+    assert_eq!(denied(b"secret", &link), Denied::Expired);
+}
+
+#[test]
+fn a_link_with_no_exp_never_expires() {
+    let link = mint(b"secret", r#"{"u":"https://example.com/a"}"#);
+    assert!(open(b"secret", &link).is_ok());
+}
+
+#[test]
+fn malformed_links_are_refused() {
+    assert_eq!(denied(b"secret", "nodot"), Denied::Malformed);
+    assert_eq!(denied(b"secret", ".sig"), Denied::Malformed);
+    assert_eq!(denied(b"secret", "body.not base64!"), Denied::Malformed);
+}
+
+#[test]
+fn a_signed_body_that_is_not_a_link_is_refused() {
+    assert_eq!(
+        denied(b"secret", &mint(b"secret", "not json")),
+        Denied::BadPayload
+    );
+    assert_eq!(
+        denied(b"secret", &mint(b"secret", r#"{"m":"GET"}"#)),
+        Denied::BadPayload
+    );
+    assert_eq!(
+        denied(b"secret", &mint(b"secret", r#"{"u":""}"#)),
+        Denied::NoTarget
+    );
+}
+
+#[test]
+fn a_header_http_cannot_carry_is_refused() {
+    let link = mint(
+        b"secret",
+        r#"{"u":"https://example.com/a","h":{"Bad Name":"x"}}"#,
+    );
+    assert_eq!(denied(b"secret", &link), Denied::BadHeader);
+    let link = mint(
+        b"secret",
+        r#"{"u":"https://example.com/a","h":{"Referer":"a\nb"}}"#,
+    );
+    assert_eq!(denied(b"secret", &link), Denied::BadHeader);
+}
+
+#[test]
+fn signed_headers_are_kept() {
+    let link = mint(
+        b"secret",
+        r#"{"u":"https://example.com/a","h":{"Referer":"https://player.example/"}}"#,
+    );
+    let cap = open(b"secret", &link).unwrap();
+    assert_eq!(cap.headers["referer"], "https://player.example/");
 }
 
 #[test]
 fn the_guard_refuses_private_loopback_and_non_https_targets() {
-    assert!(reachable(&"https://example.com/x".parse().unwrap()));
-    assert!(
-        !reachable(&"http://example.com/x".parse().unwrap()),
-        "http refused"
-    );
-    assert!(
-        !reachable(&"https://127.0.0.1/x".parse().unwrap()),
-        "loopback v4"
-    );
-    assert!(
-        !reachable(&"https://localhost/x".parse().unwrap()),
-        "localhost"
-    );
-    assert!(
-        !reachable(&"https://192.168.1.5/x".parse().unwrap()),
-        "private v4"
-    );
-    assert!(
-        !reachable(&"https://10.0.0.1/x".parse().unwrap()),
-        "private v4"
-    );
-    assert!(
-        !reachable(&"https://169.254.1.1/x".parse().unwrap()),
-        "link-local v4"
-    );
-    assert!(
-        !reachable(&"https://[::1]/x".parse().unwrap()),
-        "loopback v6"
-    );
+    let allowed = |url: &str| reachable(&url.parse().unwrap());
+    assert!(allowed("https://example.com/x"));
+    assert!(allowed("https://8.8.8.8/x"));
+    assert!(allowed("https://[2606:4700::1111]/x"));
+    for refused in [
+        "http://example.com/x",
+        "ftp://example.com/x",
+        "https://localhost/x",
+        "https://localhost./x",
+        "https://printer.local/x",
+        "https://app.localhost/x",
+        "https://127.0.0.1/x",
+        "https://2130706433/x",
+        "https://0.0.0.0/x",
+        "https://10.0.0.1/x",
+        "https://172.16.0.1/x",
+        "https://192.168.1.5/x",
+        "https://169.254.169.254/x",
+        "https://100.100.100.100/x",
+        "https://224.0.0.1/x",
+        "https://255.255.255.255/x",
+        "https://[::1]/x",
+        "https://[::]/x",
+        "https://[::ffff:127.0.0.1]/x",
+        "https://[::ffff:192.168.1.1]/x",
+        "https://[64:ff9b::a00:1]/x",
+        "https://[fd00::1]/x",
+        "https://[fe80::1]/x",
+        "https://[ff02::1]/x",
+    ] {
+        assert!(!allowed(refused), "{refused} should be refused");
+    }
+}
+
+#[test]
+fn nat64_reaches_public_addresses_only() {
+    assert!(!is_private("64:ff9b::808:808".parse().unwrap()));
+    assert!(is_private("64:ff9b::7f00:1".parse().unwrap()));
+}
+
+#[tokio::test]
+async fn a_name_that_resolves_only_to_private_addresses_is_refused() {
+    let Err(error) = resolve_public("localhost".to_string()).await else {
+        panic!("localhost resolved to a public address");
+    };
+    assert!(error.is::<Blocked>());
+}
+
+#[tokio::test]
+async fn the_client_refuses_a_name_that_resolves_privately() {
+    let client = upstream_client().unwrap();
+    let error = client.get("https://localhost/").send().await.unwrap_err();
+    assert!(caused_by::<Blocked>(&error), "{}", Chain(&error));
 }
 
 #[test]
@@ -103,34 +203,206 @@ fn one_signed_method_is_the_only_one_allowed() {
 }
 
 #[test]
-fn many_signed_methods_are_each_allowed() {
-    let want: HashSet<Method> = [Method::GET, Method::POST].into_iter().collect();
+fn a_signed_get_also_allows_head() {
     assert_eq!(
-        parse_methods(Some(Methods::Many(vec!["get".into(), "post".into()]))).unwrap(),
+        parse_methods(Some(Methods::One("GET".into()))).unwrap(),
+        [Method::GET, Method::HEAD].into_iter().collect()
+    );
+}
+
+#[test]
+fn many_signed_methods_are_each_allowed() {
+    let want: HashSet<Method> = [Method::PUT, Method::POST].into_iter().collect();
+    assert_eq!(
+        parse_methods(Some(Methods::Many(vec!["put".into(), "post".into()]))).unwrap(),
         want
     );
 }
 
 #[test]
-fn the_published_test_vector_holds() {
+fn an_empty_method_list_is_refused() {
+    assert!(matches!(
+        parse_methods(Some(Methods::Many(vec![]))),
+        Err(Denied::BadMethod)
+    ));
+}
+
+#[test]
+fn a_link_without_b_takes_any_body() {
+    let link = mint(b"secret", r#"{"u":"https://example.com/a","m":"POST"}"#);
+    assert!(open(b"secret", &link).unwrap().body_hash.is_none());
+}
+
+#[test]
+fn a_b_that_is_not_a_sha256_is_refused() {
+    for b in ["not base64!", "AAAA"] {
+        let link = mint(
+            b"secret",
+            &format!(r#"{{"u":"https://example.com/a","m":"POST","b":"{b}"}}"#),
+        );
+        assert_eq!(denied(b"secret", &link), Denied::BadPayload, "b = {b}");
+    }
+}
+
+#[tokio::test]
+async fn a_body_matching_b_passes_through() {
+    let link = mint(
+        b"secret",
+        &format!(
+            r#"{{"u":"https://example.com/a","m":"POST","b":"{}"}}"#,
+            body_hash(b"hello")
+        ),
+    );
+    let want = open(b"secret", &link).unwrap().body_hash.unwrap();
+    let body = signed_body(Body::from("hello"), &want).await.unwrap();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    assert_eq!(&bytes[..], b"hello");
+}
+
+#[tokio::test]
+async fn a_body_differing_from_b_is_refused() {
+    let want = sha256(b"hello");
+    let Err((status, reason)) = signed_body(Body::from("hellO"), &want).await else {
+        panic!("a different body passed");
+    };
+    assert_eq!((status, reason), (StatusCode::FORBIDDEN, "body mismatch"));
+}
+
+#[tokio::test]
+async fn a_body_over_the_limit_is_refused() {
+    let want = [0u8; 32];
+    let big = vec![0u8; SIGNED_BODY_LIMIT + 1];
+    let Err((status, reason)) = signed_body(Body::from(big), &want).await else {
+        panic!("an oversized body passed");
+    };
+    assert_eq!(
+        (status, reason),
+        (StatusCode::PAYLOAD_TOO_LARGE, "body too large")
+    );
+}
+
+#[test]
+fn the_published_test_vectors_hold() {
     #[derive(serde::Deserialize)]
     struct Vector {
         secret: String,
+        #[serde(default)]
+        body: Option<String>,
         payload: String,
         capability: String,
     }
-    let vector: Vector = serde_json::from_str(include_str!("../vectors/capability.json")).unwrap();
-    // A minter in any language must reproduce this exact capability from the secret and payload bytes.
-    assert_eq!(
-        mint(vector.secret.as_bytes(), &vector.payload),
-        vector.capability
-    );
-    // And Proteus must accept it.
-    assert_eq!(
-        open(vector.secret.as_bytes(), &vector.capability)
-            .unwrap()
-            .target
-            .as_str(),
-        "https://example.com/clip.mp4"
-    );
+    let vectors: Vec<Vector> =
+        serde_json::from_str(include_str!("../vectors/capability.json")).unwrap();
+    assert_eq!(vectors.len(), 2);
+    for vector in &vectors {
+        // A signer in any language must reproduce this exact link from the secret and payload bytes.
+        assert_eq!(
+            mint(vector.secret.as_bytes(), &vector.payload),
+            vector.capability
+        );
+        // And Proteus must accept it.
+        let cap = open(vector.secret.as_bytes(), &vector.capability).unwrap();
+        // The body vector's `b` is the SHA-256 of its body.
+        let want = vector.body.as_ref().map(|body| sha256(body.as_bytes()));
+        assert_eq!(cap.body_hash, want);
+    }
+    assert!(!vectors[0].payload.contains(r#""b""#));
+}
+
+/// Serve the routes on a free local port and return their base URL.
+async fn serve(secret: &[u8]) -> String {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cfg = Arc::new(Config {
+        secret: Zeroizing::new(secret.to_vec()),
+        client: upstream_client().unwrap(),
+    });
+    tokio::spawn(async move { axum::serve(listener, app(cfg)).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// The status, `Allow` header and body a request gets.
+async fn call(method: Method, url: String, body: &'static str) -> (u16, Option<String>, String) {
+    let response = reqwest::Client::new()
+        .request(method, url)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let allow = response
+        .headers()
+        .get(header::ALLOW)
+        .map(|value| value.to_str().unwrap().to_string());
+    (status, allow, response.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn the_http_surface_answers_plainly() {
+    let base = serve(b"secret").await;
+    let link = |json: &str| format!("{base}/s/{}", mint(b"secret", json));
+
+    let cases = [
+        (Method::GET, format!("{base}/healthz"), "", 200, "ok"),
+        (
+            Method::GET,
+            format!("{base}/s/nodot"),
+            "",
+            400,
+            "malformed\n",
+        ),
+        (
+            Method::GET,
+            format!(
+                "{base}/s/{}",
+                mint(b"other", r#"{"u":"https://example.com/"}"#)
+            ),
+            "",
+            403,
+            "bad signature\n",
+        ),
+        (
+            Method::GET,
+            link(r#"{"u":"https://example.com/","exp":1}"#),
+            "",
+            403,
+            "expired\n",
+        ),
+        (
+            Method::GET,
+            link(r#"{"u":"https://192.168.1.1/"}"#),
+            "",
+            403,
+            "target not allowed\n",
+        ),
+        (
+            Method::GET,
+            link(r#"{"u":"https://[::ffff:127.0.0.1]/"}"#),
+            "",
+            403,
+            "target not allowed\n",
+        ),
+        (
+            Method::POST,
+            link(&format!(
+                r#"{{"u":"https://example.com/","m":"POST","b":"{}"}}"#,
+                body_hash(b"signed")
+            )),
+            "tampered",
+            403,
+            "body mismatch\n",
+        ),
+    ];
+    for (method, url, body, status, text) in cases {
+        let (got_status, _, got_text) = call(method, url.clone(), body).await;
+        assert_eq!((got_status, got_text.as_str()), (status, text), "{url}");
+    }
+
+    let (status, allow, text) =
+        call(Method::POST, link(r#"{"u":"https://example.com/"}"#), "").await;
+    assert_eq!(status, 405);
+    assert_eq!(allow.as_deref(), Some("GET, HEAD"));
+    assert_eq!(text, "method not allowed\n");
 }

@@ -1,301 +1,567 @@
-//! Proteus is a node you run that performs signed, scoped fetches from your own IP and streams the result back.
+//! Proteus makes web requests from a machine you own, for links you sign.
 //!
-//! A cloud service (the hub) sometimes needs an outbound request it cannot make itself: an origin that blocks
-//! its datacenter IPs, or one that only answers with a header the end client will not send (a Referer). Proteus
-//! runs on a machine you own, on a home connection, and does exactly those fetches, but only ones the hub signed.
-//! It adds the headers, fetches from this machine's IP, and streams the bytes back with Range support, so the
-//! client just plays a plain URL.
-//!
-//! It is not an open proxy: every request carries a capability the hub signed with the shared secret
-//! (RELAY_SECRET); private and loopback targets are refused; and the method is signed too, so a GET capability
-//! can never be replayed as a POST. It knows nothing about any particular source.
+//! A link names its target, methods, headers and expiry, signed with HMAC-SHA256 under a secret this machine shares
+//! with the signer. Proteus checks the signature, fetches the target from this machine, and streams the response back,
+//! Range requests included. It fetches public https addresses only: a private, loopback or link-local address is
+//! refused whether the link names it, a DNS answer points at it, or a redirect leads to it.
 
 use std::collections::{HashMap, HashSet};
+use std::error::Error as StdError;
+use std::fmt;
+use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::future::IntoFuture;
-use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{ErrorKind, IsTerminal, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::Router;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use eyre::WrapErr as _;
 use hmac::{Hmac, Mac};
+use sha2::Digest as _;
 use zeroize::Zeroizing;
 
 #[cfg(test)]
 mod main_tests;
 
-/// Request headers forwarded to the target. The signer's own headers ride in the capability.
-const PASS_TO_TARGET: &[&str] = &[
-    "range",
-    "if-range",
-    "accept",
-    "accept-encoding",
-    "content-type",
-    "content-length",
+const HELP: &str = "\
+Make web requests from a machine you own, so your servers can reach what their own IP can't
+
+Usage: proteus
+
+Prints a url and a secret; links signed with the secret fetch from this machine.
+
+Environment:
+  RELAY_SECRET    the signing secret [default: saved in ~/.config/proteus/secret]
+  PROTEUS_TUNNEL  off serves on 127.0.0.1 with no tunnel, to front it yourself
+  PORT            the local port [default: 8787]
+  RUST_LOG        the log filter [default: info]
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Docs: https://github.com/miraclx/proteus
+";
+
+/// The local port when PORT is unset.
+const DEFAULT_PORT: u16 = 8787;
+
+/// Request headers taken from the caller and sent to the target, unless the link signs its own value for one.
+static PASS_TO_TARGET: [HeaderName; 4] = [
+    header::RANGE,
+    header::IF_RANGE,
+    header::ACCEPT,
+    header::ACCEPT_ENCODING,
 ];
+/// Request headers that describe a body, sent to the target only for a method that carries one.
+static PASS_WITH_BODY: [HeaderName; 2] = [header::CONTENT_TYPE, header::CONTENT_LENGTH];
 /// Response headers never passed back: hop-by-hop ones (they describe the node's own connection to the target),
-/// `set-cookie` (cookies would land on the relay's shared host for every target) and `alt-svc` (it would point the
-/// client at a protocol the relay does not serve). Every other header the target sent reaches the client.
-const HELD_FROM_CLIENT: &[&str] = &[
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    "set-cookie",
-    "alt-svc",
+/// `set-cookie` (cookies would land on the node's shared host for every target) and `alt-svc` (it would point the
+/// client at a protocol the node does not serve). Every other header the target sent reaches the client.
+static HELD_FROM_CLIENT: [HeaderName; 10] = [
+    header::CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    header::PROXY_AUTHENTICATE,
+    header::PROXY_AUTHORIZATION,
+    header::TE,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+    header::SET_COOKIE,
+    header::ALT_SVC,
 ];
+
+/// How long a connection to the target may take to open, and how long the target may go quiet mid-answer.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Redirects followed per request, each checked like the link's own target.
+const MAX_REDIRECTS: usize = 10;
+/// The largest request body a link with `b` accepts: Proteus holds it in memory to hash it before sending it on.
+const SIGNED_BODY_LIMIT: usize = 8 * 1024 * 1024;
 
 /// The OpenTunnel profile and route names. Both are stable, so the public URL is the same across restarts.
 const PROFILE: &str = "proteus";
 const ROUTE: &str = "proteus";
 
-/// What the node holds for the life of the process: the secret it verifies capabilities with, and one client.
+/// What the node holds for the life of the process: the secret it verifies links with, and one client.
 struct Config {
     secret: Zeroizing<Vec<u8>>,
     client: reqwest::Client,
 }
 
-#[tokio::main]
-async fn main() -> eyre::Result<()> {
+fn main() -> ExitCode {
+    if let Some(arg) = std::env::args_os().nth(1) {
+        return match arg.to_str() {
+            Some("-h" | "--help") => {
+                print!("{HELP}");
+                ExitCode::SUCCESS
+            }
+            Some("-V" | "--version") => {
+                println!("proteus {}", env!("CARGO_PKG_VERSION"));
+                ExitCode::SUCCESS
+            }
+            _ => {
+                eprintln!(
+                    "proteus: unexpected argument '{}'\nRun 'proteus --help' for usage.",
+                    arg.to_string_lossy()
+                );
+                ExitCode::from(2)
+            }
+        };
+    }
+
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .init();
 
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(8787);
-    let secret = load_secret()?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .build()?;
-    let cfg = Arc::new(Config { secret, client });
-
-    let app = Router::new()
-        .route("/healthz", get(|| async { "ok" }))
-        .route("/s/{cap}", any(relay))
-        .with_state(cfg);
-
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    if tunnel_disabled() {
-        tracing::info!(
-            port,
-            "proteus listening; front it with a tunnel yourself and give the signer that url"
-        );
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown())
-            .await?;
-        return Ok(());
+    let outcome = tokio::runtime::Runtime::new()
+        .wrap_err("could not start the async runtime")
+        .and_then(|runtime| runtime.block_on(run()));
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("proteus: {error:#}");
+            ExitCode::FAILURE
+        }
     }
-    serve_through_tunnel(app, listener, port).await
+}
+
+/// Load the secret, listen locally, open the tunnel unless it is turned off, and serve until Ctrl-C.
+async fn run() -> eyre::Result<()> {
+    let port = port()?;
+    let secret = load_secret()?;
+    let cfg = Arc::new(Config {
+        secret,
+        client: upstream_client()?,
+    });
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .wrap_err_with(|| {
+            format!("could not listen on 127.0.0.1:{port} (set PORT to use another port)")
+        })?;
+
+    let mut tunnel = if tunnel_disabled() {
+        println!("your url      http://127.0.0.1:{port}");
+        None
+    } else {
+        let (tunnel, url) = open_tunnel(port).await?;
+        println!("your url      {url}");
+        Some(tunnel)
+    };
+
+    tokio::select! {
+        served = axum::serve(listener, app(cfg)).into_future() => served?,
+        closed = tunnel_closed(tunnel.as_mut()) => closed?,
+        () = shutdown() => tracing::info!("shutting down"),
+    }
+    Ok(())
+}
+
+/// The routes: `/healthz` answers `ok`, `/s/<link>` relays a signed link.
+fn app(cfg: Arc<Config>) -> Router {
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/s/{link}", any(relay))
+        .with_state(cfg)
+}
+
+/// PORT if set, else the default. A value that is not a port is an error, never a silent fallback.
+fn port() -> eyre::Result<u16> {
+    let Some(value) = std::env::var_os("PORT").filter(|value| !value.is_empty()) else {
+        return Ok(DEFAULT_PORT);
+    };
+    value
+        .to_str()
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "PORT must be a number from 1 to 65535, got '{}'",
+                value.to_string_lossy()
+            )
+        })
 }
 
 /// Whether the embedded tunnel is turned off (PROTEUS_TUNNEL=off), leaving the operator to front the local port.
 fn tunnel_disabled() -> bool {
     matches!(
         std::env::var("PROTEUS_TUNNEL").as_deref(),
-        Ok("off") | Ok("0") | Ok("none")
+        Ok("off" | "0" | "none")
     )
 }
 
-/// Bring up the OpenTunnel bridge for the local server, print the public URL, and run both until either stops.
-async fn serve_through_tunnel(
-    app: Router,
-    listener: tokio::net::TcpListener,
-    port: u16,
-) -> eyre::Result<()> {
+/// Bring up the OpenTunnel bridge to the local port and return it with its public URL.
+async fn open_tunnel(port: u16) -> eyre::Result<(opentunnel::Tunnel, String)> {
+    const FAILED: &str = "could not open the tunnel (PROTEUS_TUNNEL=off serves without one)";
     let client = opentunnel::Client::default();
-    client.ensure(PROFILE).await?;
+    client.ensure(PROFILE).await.wrap_err(FAILED)?;
     let target = format!("127.0.0.1:{port}");
     let routes: opentunnel::Routes =
         [(ROUTE.to_string(), opentunnel::Route::new(target.as_str()))].into();
-    let mut tunnel = client.connect(PROFILE, routes)?;
-    tunnel.ready().await?;
+    let tunnel = client.connect(PROFILE, routes).wrap_err(FAILED)?;
+    tunnel.ready().await.wrap_err(FAILED)?;
     let url = format!("https://{ROUTE}.{}", tunnel.status().hostname);
-    println!("your url      {url}");
-
-    tokio::select! {
-        served = axum::serve(listener, app).into_future() => served?,
-        tunnelled = tunnel.wait() => tunnelled?,
-        _ = shutdown() => tracing::info!("shutting down"),
-    }
-    Ok(())
+    Ok((tunnel, url))
 }
 
-/// Resolves on Ctrl-C, for a clean exit.
+/// Resolves when the tunnel stops; never, when there is no tunnel.
+async fn tunnel_closed(tunnel: Option<&mut opentunnel::Tunnel>) -> eyre::Result<()> {
+    match tunnel {
+        Some(tunnel) => tunnel.wait().await.wrap_err("the tunnel closed"),
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves on Ctrl-C. Open streams are dropped rather than drained, so a long download never holds the exit.
 async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// The shared secret the signer and this node both hold: RELAY_SECRET if set, otherwise one stored in the
-/// config file, generated and printed once on first run so the operator can hand it to the signer.
+/// The secret the signer and this node both hold: RELAY_SECRET if set, otherwise the one saved in the config
+/// file, generated and printed once on first run so the operator can hand it to the signer.
 fn load_secret() -> eyre::Result<Zeroizing<Vec<u8>>> {
-    if let Ok(env) = std::env::var("RELAY_SECRET") {
-        if !env.is_empty() {
-            return Ok(Zeroizing::new(env.into_bytes()));
-        }
+    if let Some(env) = std::env::var_os("RELAY_SECRET").filter(|env| !env.is_empty()) {
+        println!("your secret   from RELAY_SECRET");
+        return Ok(Zeroizing::new(env.into_encoded_bytes()));
     }
     let path = secret_path()?;
-    if let Ok(saved) = std::fs::read_to_string(&path) {
-        let saved = saved.trim();
-        if !saved.is_empty() {
-            return Ok(Zeroizing::new(saved.as_bytes().to_vec()));
+    match std::fs::read(&path) {
+        Ok(saved) => {
+            let saved = Zeroizing::new(saved);
+            let saved = saved.trim_ascii();
+            if !saved.is_empty() {
+                println!("your secret   saved in {}", shown(&path));
+                return Ok(Zeroizing::new(saved.to_vec()));
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        // Any other failure stops here: making a new secret would silently break every signer holding the old one.
+        Err(error) => {
+            return Err(error)
+                .wrap_err_with(|| format!("could not read the secret in {}", shown(&path)))
         }
     }
-    let secret = new_secret();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(&path, &secret)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    println!("your secret   {secret}   (saved to {})", path.display());
-    Ok(Zeroizing::new(secret.into_bytes()))
+    let secret = new_secret()?;
+    save_secret(&path, &secret).wrap_err_with(|| {
+        format!(
+            "could not save the secret to {} (set RELAY_SECRET instead)",
+            shown(&path)
+        )
+    })?;
+    println!(
+        "your secret   {}   (saved to {})",
+        secret.as_str(),
+        shown(&path)
+    );
+    Ok(Zeroizing::new(secret.as_bytes().to_vec()))
 }
 
 /// Thirty-two random bytes as one url-safe string.
-fn new_secret() -> String {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).expect("the os random source is available");
-    URL_SAFE_NO_PAD.encode(bytes)
+fn new_secret() -> eyre::Result<Zeroizing<String>> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    getrandom::fill(bytes.as_mut_slice())
+        .map_err(|error| eyre::eyre!("the system random source failed: {error}"))?;
+    Ok(Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes.as_slice())))
+}
+
+/// Write the secret readable by this user only, from the moment the file exists.
+fn save_secret(path: &std::path::Path, secret: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // `mode` applies only when the file is created; an existing empty file keeps its old bits otherwise.
+    file.set_permissions(Permissions::from_mode(0o600))?;
+    writeln!(file, "{secret}")
 }
 
 /// Where the generated secret lives: $XDG_CONFIG_HOME/proteus/secret, else ~/.config/proteus/secret.
 fn secret_path() -> eyre::Result<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .ok_or_else(|| {
-            eyre::eyre!("no XDG_CONFIG_HOME or HOME to store the secret; set RELAY_SECRET instead")
+            eyre::eyre!(
+                "no XDG_CONFIG_HOME or HOME to save the secret in (set RELAY_SECRET instead)"
+            )
         })?;
     Ok(base.join("proteus").join("secret"))
 }
 
-/// Host and path only: never the query string (signed media URLs carry credentials there) or the capability.
+/// A path as the operator would type it, with the home directory shown as `~`.
+fn shown(path: &std::path::Path) -> String {
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+    match home
+        .as_deref()
+        .and_then(|home| path.strip_prefix(home).ok())
+    {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// Host and path only: never the query string (signed media URLs carry credentials there), the userinfo, or the
+/// link itself.
 fn target_label(target: &url::Url) -> String {
     let host = target.host_str().unwrap_or("");
     let port = target.port().map(|p| format!(":{p}")).unwrap_or_default();
     format!("{host}{port}{}", target.path())
 }
 
-/// Open the capability, enforce the signed method, then fetch and stream the target.
+/// Open the link, enforce its signed methods, then fetch and stream the target.
 async fn relay(
     State(cfg): State<Arc<Config>>,
     method: Method,
-    Path(cap): Path<String>,
+    Path(link): Path<String>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let cap = match open(&cfg.secret, &cap) {
+    let cap = match open(&cfg.secret, &link) {
         Ok(cap) => cap,
         Err(denied) => {
-            tracing::warn!(%method, reason = %denied, "relay refused");
-            return (denied.status(), denied.to_string()).into_response();
+            tracing::warn!(%method, reason = %denied, "refused");
+            return answer(denied.status(), denied);
         }
     };
+    let label = target_label(&cap.target);
     if !cap.methods.contains(&method) {
-        tracing::warn!(%method, target = %target_label(&cap.target), "relay refused: method not allowed");
-        let allow = cap
-            .methods
-            .iter()
-            .map(Method::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut out = HeaderMap::new();
-        if let Ok(value) = HeaderValue::from_str(&allow) {
-            out.insert(HeaderName::from_static("allow"), value);
-        }
-        return (StatusCode::METHOD_NOT_ALLOWED, out, "method not allowed").into_response();
+        tracing::warn!(%method, target = %label, reason = "method not allowed", "refused");
+        return method_not_allowed(&cap.methods);
     }
-    let started = std::time::Instant::now();
-    let response = forward(&cfg.client, cap.clone(), method.clone(), headers, body).await;
+    let body = match cap.body_hash {
+        Some(want) => match signed_body(body, &want).await {
+            Ok(body) => body,
+            Err((status, reason)) => {
+                tracing::warn!(%method, target = %label, reason, "refused");
+                return answer(status, reason);
+            }
+        },
+        None => body,
+    };
+    let started = Instant::now();
+    let response = forward(&cfg.client, cap, &method, headers, body, &label).await;
     tracing::info!(
         %method,
-        target = %target_label(&cap.target),
+        target = %label,
         status = response.status().as_u16(),
         ms = started.elapsed().as_millis() as u64,
-        "relay"
+        "relayed"
     );
     response
 }
 
-/// Fetch the capability's target and stream the response back, forwarding Range and (for body methods) the body.
+/// Read the whole request body and check it against the signed SHA-256, before anything reaches the target.
+async fn signed_body(body: Body, want: &[u8; 32]) -> Result<Body, (StatusCode, &'static str)> {
+    let bytes = match axum::body::to_bytes(body, SIGNED_BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(error) if caused_by::<http_body_util::LengthLimitError>(&error) => {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, "body too large"))
+        }
+        Err(_) => return Err((StatusCode::BAD_REQUEST, "body unreadable")),
+    };
+    if sha2::Sha256::digest(&bytes).as_slice() != want.as_slice() {
+        return Err((Denied::BodyMismatch.status(), "body mismatch"));
+    }
+    Ok(Body::from(bytes))
+}
+
+/// A one-line plain-text answer the caller can match on.
+fn answer(status: StatusCode, reason: impl fmt::Display) -> Response {
+    (status, format!("{reason}\n")).into_response()
+}
+
+/// 405, with `Allow` naming the methods the link does take.
+fn method_not_allowed(methods: &HashSet<Method>) -> Response {
+    let mut allowed: Vec<&str> = methods.iter().map(Method::as_str).collect();
+    allowed.sort_unstable();
+    let mut response = answer(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    if let Ok(value) = HeaderValue::from_str(&allowed.join(", ")) {
+        response.headers_mut().insert(header::ALLOW, value);
+    }
+    response
+}
+
+/// Fetch the link's target and stream the response back, forwarding Range and, for body methods, the body.
 async fn forward(
     client: &reqwest::Client,
     cap: Capability,
-    method: Method,
-    headers: HeaderMap,
+    method: &Method,
+    incoming: HeaderMap,
     body: Body,
+    label: &str,
 ) -> Response {
-    let upstream_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
-        Ok(method) => method,
-        Err(_) => return (StatusCode::BAD_REQUEST, "bad method").into_response(),
-    };
-    let mut req = client.request(upstream_method, cap.target);
-    for (name, value) in &cap.headers {
-        req = req.header(name, value);
-    }
-    // The signed headers win when the caller's HTTP client adds its own (for example fetch's text/plain
-    // content-type on a string body). Forwarding both lets the upstream see a value the signature did not cover.
-    for name in PASS_TO_TARGET {
-        if cap
-            .headers
-            .keys()
-            .any(|signed| signed.eq_ignore_ascii_case(name))
-        {
+    let carries_body = method != Method::GET && method != Method::HEAD;
+    // The signed headers win over the caller's (for example fetch's text/plain content-type on a string body):
+    // forwarding both would let the target see a value the signature did not cover.
+    let mut headers = cap.headers;
+    let passed = PASS_TO_TARGET
+        .iter()
+        .chain(PASS_WITH_BODY.iter().filter(|_| carries_body));
+    for name in passed {
+        if headers.contains_key(name) {
             continue;
         }
-        if let Some(value) = headers.get(*name) {
-            req = req.header(*name, value);
+        for value in incoming.get_all(name) {
+            headers.append(name.clone(), value.clone());
         }
     }
-    if method != Method::GET && method != Method::HEAD {
+    let mut req = client.request(method.clone(), cap.target).headers(headers);
+    if carries_body {
         req = req.body(reqwest::Body::wrap_stream(body.into_data_stream()));
     }
 
     let upstream = match req.send().await {
         Ok(upstream) => upstream,
         Err(error) => {
-            tracing::warn!(%error, "upstream fetch failed");
-            return (StatusCode::BAD_GATEWAY, "relay error").into_response();
+            let error = error.without_url();
+            let (status, reason) = if caused_by::<Blocked>(&error) {
+                (StatusCode::FORBIDDEN, Denied::TargetNotAllowed.to_string())
+            } else if error.is_timeout() {
+                (StatusCode::GATEWAY_TIMEOUT, "target timed out".to_string())
+            } else {
+                (StatusCode::BAD_GATEWAY, "target unreachable".to_string())
+            };
+            tracing::warn!(%method, target = %label, error = %Chain(&error), "{reason}");
+            return answer(status, reason);
         }
     };
-    let status =
-        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut out = HeaderMap::new();
+    let status = upstream.status();
+    let mut out = HeaderMap::with_capacity(upstream.headers().len());
     for (name, value) in upstream.headers() {
-        if !HELD_FROM_CLIENT.contains(&name.as_str()) {
+        if !HELD_FROM_CLIENT.contains(name) {
             out.append(name.clone(), value.clone());
         }
     }
-    out.entry(HeaderName::from_static("accept-ranges"))
-        .or_insert(HeaderValue::from_static("bytes"));
+    // A 206 proves the target serves ranges; say so for players that look for the header before they seek.
+    if status == StatusCode::PARTIAL_CONTENT {
+        out.entry(header::ACCEPT_RANGES)
+            .or_insert(HeaderValue::from_static("bytes"));
+    }
     if method == Method::HEAD {
         return (status, out).into_response();
     }
     (status, out, Body::from_stream(upstream.bytes_stream())).into_response()
 }
 
-/// A verified capability: fetch this target, with these headers, by one of these methods.
-#[derive(Clone)]
+/// A target refused after the link was opened: a DNS answer or a redirect that leads somewhere private.
+#[derive(thiserror::Error, Debug)]
+enum Blocked {
+    #[error("{0} resolves to private addresses only")]
+    PrivateName(String),
+    #[error("redirect to a target that is not allowed")]
+    Redirect,
+}
+
+/// Whether an error of type `E` appears anywhere in this error's chain of causes.
+fn caused_by<E: StdError + 'static>(error: &(dyn StdError + 'static)) -> bool {
+    let mut next = Some(error);
+    while let Some(error) = next {
+        if error.is::<E>() {
+            return true;
+        }
+        next = error.source();
+    }
+    false
+}
+
+/// An error and its causes on one line, `a: b: c`.
+struct Chain<'a>(&'a (dyn StdError + 'static));
+
+impl fmt::Display for Chain<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)?;
+        let mut source = self.0.source();
+        while let Some(cause) = source {
+            write!(f, ": {cause}")?;
+            source = cause.source();
+        }
+        Ok(())
+    }
+}
+
+/// The client every fetch goes through. It dials only public addresses (checked on the exact addresses DNS
+/// returns, so a name cannot rebind to the LAN between check and connect), follows only redirects a link could
+/// have named, and ignores proxy settings so every fetch leaves from this machine.
+fn upstream_client() -> eyre::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .https_only(true)
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicOnly))
+        .redirect(reqwest::redirect::Policy::custom(follow_redirect))
+        .build()
+        .wrap_err("could not build the http client")
+}
+
+/// Follow a redirect only to a target a link itself could name.
+fn follow_redirect(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Action {
+    // `previous` starts with the original URL, so it holds one more entry than the redirects taken so far.
+    if attempt.previous().len() > MAX_REDIRECTS {
+        attempt.error("too many redirects")
+    } else if !reachable(attempt.url()) {
+        attempt.error(Blocked::Redirect)
+    } else {
+        attempt.follow()
+    }
+}
+
+/// Resolves names the system way, then drops every private address, so a DNS answer cannot aim Proteus at the LAN.
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(resolve_public(name.as_str().to_owned()))
+    }
+}
+
+/// The public addresses a name resolves to, or an error if it has none.
+async fn resolve_public(
+    host: String,
+) -> Result<reqwest::dns::Addrs, Box<dyn StdError + Send + Sync>> {
+    // Port 0 is a placeholder: the connector sets the URL's port on each address.
+    let public: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+        .await?
+        .filter(|addr| !is_private(addr.ip()))
+        .collect();
+    if public.is_empty() {
+        return Err(Box::new(Blocked::PrivateName(host)));
+    }
+    Ok(Box::new(public.into_iter()))
+}
+
+/// A verified link: fetch this target, with these headers, by one of these methods, with this exact body when
+/// `body_hash` is set.
 struct Capability {
     target: url::Url,
     methods: HashSet<Method>,
-    headers: HashMap<String, String>,
+    headers: HeaderMap,
+    body_hash: Option<[u8; 32]>,
 }
 
-/// Why a capability was refused. Each variant is the lowercase message the client sees.
+/// Why a link was refused. Each message is the exact one-line body the caller gets, so it is a stable contract.
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
 enum Denied {
     #[error("malformed")]
@@ -310,32 +576,40 @@ enum Denied {
     Expired,
     #[error("bad method")]
     BadMethod,
+    #[error("bad header")]
+    BadHeader,
     #[error("target not allowed")]
     TargetNotAllowed,
+    #[error("body mismatch")]
+    BodyMismatch,
 }
 
 impl Denied {
-    /// The HTTP status a client sees for this refusal: a disallowed target is the caller's mistake (400),
-    /// everything else is a failed credential (403).
+    /// The HTTP status for this refusal: a link that cannot be read is a bad request (400); a readable link this
+    /// node will not honour (wrong secret, past its expiry, a target it refuses) is forbidden (403).
     fn status(&self) -> StatusCode {
         match self {
-            Denied::TargetNotAllowed => StatusCode::BAD_REQUEST,
-            _ => StatusCode::FORBIDDEN,
+            Denied::BadSignature
+            | Denied::Expired
+            | Denied::TargetNotAllowed
+            | Denied::BodyMismatch => StatusCode::FORBIDDEN,
+            Denied::Malformed
+            | Denied::BadPayload
+            | Denied::NoTarget
+            | Denied::BadMethod
+            | Denied::BadHeader => StatusCode::BAD_REQUEST,
         }
     }
 }
 
-/// Verify the HMAC and parse the wire claim into a validated capability. Constant-time over the signature;
-/// never panics on input.
-fn open(secret: &[u8], cap: &str) -> Result<Capability, Denied> {
-    let dot = cap.rfind('.').ok_or(Denied::Malformed)?;
-    if dot < 1 {
-        return Err(Denied::Malformed);
-    }
-    let (body, sig) = (&cap[..dot], &cap[dot + 1..]);
-    let sig = URL_SAFE_NO_PAD
-        .decode(sig)
-        .map_err(|_| Denied::BadSignature)?;
+/// Verify the HMAC, then parse the signed body into a capability. The signature is checked in constant time and
+/// before anything in the body is read; nothing here panics on input.
+fn open(secret: &[u8], link: &str) -> Result<Capability, Denied> {
+    let (body, sig) = link
+        .rsplit_once('.')
+        .filter(|(body, _)| !body.is_empty())
+        .ok_or(Denied::Malformed)?;
+    let sig = URL_SAFE_NO_PAD.decode(sig).map_err(|_| Denied::Malformed)?;
     let mut mac =
         Hmac::<sha2::Sha256>::new_from_slice(secret).expect("hmac accepts a key of any length");
     mac.update(body.as_bytes());
@@ -348,23 +622,26 @@ fn open(secret: &[u8], cap: &str) -> Result<Capability, Denied> {
     claim.into_capability()
 }
 
-/// The wire form of a capability, exactly as the hub signs it.
+/// The signed body of a link, exactly as the signer writes it.
 #[derive(serde::Deserialize)]
 struct Claim {
     /// Target URL.
     u: String,
-    /// Method(s) the hub authorised; absent means GET and HEAD.
+    /// Method(s) the signer allows; absent means GET.
     #[serde(default)]
     m: Option<Methods>,
     /// Headers to send to the target, e.g. {"Referer": "https://..."}.
     #[serde(default)]
     h: HashMap<String, String>,
-    /// Unix seconds after which the capability is refused.
+    /// Unix seconds after which the link is refused; absent means it never expires.
     #[serde(default)]
     exp: Option<i64>,
+    /// base64url (no padding) SHA-256 of the exact request body; absent means any body.
+    #[serde(default)]
+    b: Option<String>,
 }
 
-/// A capability authorises one method or several.
+/// A link allows one method or several.
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 enum Methods {
@@ -373,12 +650,10 @@ enum Methods {
 }
 
 impl Claim {
-    /// Turn the wire form into a validated capability: check expiry, then parse and vet the target and methods.
+    /// Check the expiry, then parse and vet the target, methods and headers.
     fn into_capability(self) -> Result<Capability, Denied> {
-        if let Some(exp) = self.exp {
-            if now_secs() > exp {
-                return Err(Denied::Expired);
-            }
+        if self.exp.is_some_and(|exp| now_secs() > exp) {
+            return Err(Denied::Expired);
         }
         if self.u.is_empty() {
             return Err(Denied::NoTarget);
@@ -390,27 +665,53 @@ impl Claim {
         Ok(Capability {
             target,
             methods: parse_methods(self.m)?,
-            headers: self.h,
+            headers: parse_headers(self.h)?,
+            body_hash: self.b.as_deref().map(parse_body_hash).transpose()?,
         })
     }
 }
 
-/// The methods a capability authorises, uppercased; absent means GET and HEAD.
+/// The methods a link allows, uppercased. Absent means GET, and GET always brings HEAD with it.
 fn parse_methods(m: Option<Methods>) -> Result<HashSet<Method>, Denied> {
     let raw = match m {
-        None => return Ok([Method::GET, Method::HEAD].into_iter().collect()),
+        None => vec!["GET".to_string()],
         Some(Methods::One(one)) => vec![one],
         Some(Methods::Many(many)) => many,
     };
-    raw.into_iter()
+    let mut methods = raw
+        .into_iter()
         .map(|name| {
             Method::from_bytes(name.to_uppercase().as_bytes()).map_err(|_| Denied::BadMethod)
         })
-        .collect()
+        .collect::<Result<HashSet<_>, _>>()?;
+    if methods.is_empty() {
+        return Err(Denied::BadMethod);
+    }
+    if methods.contains(&Method::GET) {
+        methods.insert(Method::HEAD);
+    }
+    Ok(methods)
 }
 
-/// https only, and never a private, loopback, or link-local host. DNS-name targets resolve at fetch time; a
-/// fuller resolve-then-check is a follow-up, and every target is hub-signed already.
+/// A signed body hash: base64url, no padding, of exactly 32 bytes.
+fn parse_body_hash(b: &str) -> Result<[u8; 32], Denied> {
+    let bytes = URL_SAFE_NO_PAD.decode(b).map_err(|_| Denied::BadPayload)?;
+    bytes.try_into().map_err(|_| Denied::BadPayload)
+}
+
+/// The signed headers as a header map, refusing any name or value HTTP cannot carry.
+fn parse_headers(h: HashMap<String, String>) -> Result<HeaderMap, Denied> {
+    let mut headers = HeaderMap::with_capacity(h.len());
+    for (name, value) in h {
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| Denied::BadHeader)?;
+        let value = HeaderValue::from_str(&value).map_err(|_| Denied::BadHeader)?;
+        headers.append(name, value);
+    }
+    Ok(headers)
+}
+
+/// https only, and never a private, loopback or link-local host. A name is checked again on every address it
+/// resolves to, at connect time ([`PublicOnly`]).
 fn reachable(url: &url::Url) -> bool {
     if url.scheme() != "https" {
         return false;
@@ -418,35 +719,66 @@ fn reachable(url: &url::Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => !is_private(IpAddr::V4(ip)),
         Some(url::Host::Ipv6(ip)) => !is_private(IpAddr::V6(ip)),
-        Some(url::Host::Domain(domain)) => domain != "localhost" && !domain.ends_with(".local"),
+        Some(url::Host::Domain(domain)) => {
+            let domain = domain.trim_end_matches('.');
+            domain != "localhost" && !domain.ends_with(".localhost") && !domain.ends_with(".local")
+        }
         None => false,
     }
 }
 
-/// Whether an address is one Proteus must never be aimed at: the home LAN, the loopback, or an unrouted range.
+/// Whether an address is one Proteus must never be aimed at: the home LAN, the loopback, a shared or reserved
+/// range, or an IPv6 form that carries one of those.
 fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
             v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
                 || v4.is_unspecified()
-                || v4.octets()[0] == 0
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || a == 0
+                || a >= 240
+                // 100.64.0.0/10, carrier-grade NAT and Tailscale.
+                || (a == 100 && (b & 0xc0) == 64)
+                // 192.0.0.0/24, IETF protocol assignments.
+                || (a == 192 && b == 0 && c == 0)
+                // 198.18.0.0/15, benchmarking.
+                || (a == 198 && (b & 0xfe) == 18)
         }
         IpAddr::V6(v6) => {
-            let first = v6.segments()[0];
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            // 64:ff9b::/96, NAT64: the IPv4 address in the last 32 bits is the one reached.
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let v4 = Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7]));
+                return is_private(IpAddr::V4(v4));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80
+                || v6.is_multicast()
+                // ::/96, the retired IPv4-compatible form.
+                || s[..6] == [0; 6]
+                // 64:ff9b:1::/48, local-use NAT64.
+                || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1)
+                // fc00::/7, unique local.
+                || (s[0] & 0xfe00) == 0xfc00
+                // fe80::/10, link-local.
+                || (s[0] & 0xffc0) == 0xfe80
+                // fec0::/10, the retired site-local range.
+                || (s[0] & 0xffc0) == 0xfec0
         }
     }
 }
 
-/// Unix seconds now, or 0 if the clock is before the epoch (which never counts as unexpired).
+/// Unix seconds now. A clock set before 1970 reads as 0.
 fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|since| since.as_secs() as i64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }

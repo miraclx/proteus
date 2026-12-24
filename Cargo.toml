@@ -2,8 +2,14 @@
 name = "proteus"
 version = "0.1.0"
 edition = "2021"
-description = "A node you run that makes signed, scoped fetches from wherever you run it and streams the result back."
+rust-version = "1.89"
+description = "Makes web requests from a machine you own, so your servers can reach what their own IP can't."
+repository = "https://github.com/miraclx/proteus"
+readme = "README.md"
 license = "MIT OR Apache-2.0"
+keywords = ["relay", "proxy", "hmac", "tunnel", "self-hosted"]
+categories = ["command-line-utilities", "network-programming", "web-programming::http-server"]
+include = ["/src", "/vectors", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [dependencies]
 axum = "0.8"
@@ -11,6 +17,7 @@ base64 = "0.22"
 eyre = "0.6"
 getrandom = "0.4.4"
 hmac = "0.12"
+http-body-util = "0.1"
 opentunnel = "0.7.0"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2", "charset"] }
 serde = { version = "1", features = ["derive"] }

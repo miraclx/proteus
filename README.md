@@ -3,78 +3,115 @@
 _I am that I am not._
 
 Proteus makes web requests from a machine you own, so your servers can reach what their own IP can't. A blocked CDN
-plays; a region-locked API answers; a host that wants a header your app can't send gives it up.
+plays, a region-locked API answers, and a host that wants a header your app can't send gets it.
 
 ## Install
 
     cargo install --git https://github.com/miraclx/proteus
 
-Prebuilt binaries will come with the first release.
+It runs on macOS and Linux.
 
 ## Use it
 
-Run it. You get a URL and a secret:
+Run it on a machine the target will answer, such as the computer at home. You get a URL and a secret:
 
 ```
 $ proteus
-your secret   2b7Kqk8Jr4wVsdH9mQp0Zxg3Lt6Cn1Ue5Ro_8Aie0   (saved to ~/.config/proteus/secret)
-your url      https://proteus.2w5oc6c.opentunnel.xyz
+your secret   Xq3vN8kTz0bW5mJr2Lc7Hy9Pd4Fs6Ag1Ue_Ko-iRwM8   (saved to ~/.config/proteus/secret)
+your url      https://proteus.k3v9q2m7xh4d.opentunnel.xyz
 ```
 
-Sign a link for whatever your servers can't reach:
+Sign a link for whatever your servers can't reach, with the [`sign`](#links) function below:
 
 ```js
-const link = sign(secret, { u: "https://cdn.example/clip.mp4", h: { Referer: "https://player.example/" } });
-// https://proteus.2w5oc6c.opentunnel.xyz/s/eyJ1Ijoi...
+const link = `${url}/s/${sign(secret, { u: "https://cdn.example/clip.mp4", h: { Referer: "https://player.example/" } })}`;
 ```
 
 Open it. Proteus fetches `clip.mp4` from your machine, with the Referer the CDN wanted, and streams it back. It is a
-plain URL: open it in a browser, drop it in a video player, `curl` it.
+plain URL: open it in a browser, drop it in a video player, or `curl` it. Seeking works, because Range requests pass
+through:
 
-Different target? Sign another. The target rides in the link, so one node serves anything you sign:
-
-```js
-const inside = sign(secret, { u: "https://api.example/inside", m: "POST", h: { Authorization: "..." } });
+```
+$ curl -s -r 0-99 -o /dev/null -w '%{http_code} %{size_download}\n' "$link"
+206 100
 ```
 
-## The link
+Different target? Sign another. The target rides in the link, so one Proteus serves anything you sign. Here `b` pins
+the body, so this link runs this one search:
 
-`sign` builds `body.sig`: base64url of the payload, a dot, then base64url of `HMAC-SHA256(secret, body)`.
+```js
+const body = JSON.stringify({ q: "dune" });
+const search = sign(secret, { u: "https://api.example/search", m: "POST", b: sha256(body) });
+await fetch(`${url}/s/${search}`, { method: "POST", body });
+```
+
+## Reference
+
+### Links
+
+A link is `<url>/s/<body>.<sig>`. `body` is the base64url of a JSON object, and `sig` is the base64url of
+`HMAC-SHA256(secret, body)`, both without padding.
 
 | field | meaning |
 | ----- | ------- |
-| `u` | target url (https) |
-| `m` | method(s) allowed; absent means `GET` and `HEAD` |
+| `u` | the target, an `https` URL |
+| `m` | the method, or a list of them; absent means `GET`, and `GET` also allows `HEAD` |
 | `h` | headers to send to the target |
-| `exp` | unix seconds it expires; keep it past the end of a session |
-
-A `POST` body is forwarded to the target; a `GET` link stays `GET`.
+| `exp` | unix seconds after which the link is refused; absent means it never expires |
+| `b` | base64url SHA-256 of the exact request body; any other body is refused before the target is contacted |
 
 ```js
-import { createHmac } from "node:crypto";
-const b64url = (b) => Buffer.from(b).toString("base64url");
+import { createHash, createHmac } from "node:crypto";
 
-export function sign(secret, { u, m, h, exp }) {
-  const body = b64url(JSON.stringify({ u, m, h, exp }));
-  return `${body}.${b64url(createHmac("sha256", secret).update(body).digest())}`;
+export const sha256 = (body) => createHash("sha256").update(body).digest("base64url");
+
+export function sign(secret, claim) {
+  const body = Buffer.from(JSON.stringify(claim)).toString("base64url");
+  return `${body}.${createHmac("sha256", secret).update(body).digest("base64url")}`;
 }
 ```
 
 Any language reproduces [`vectors/capability.json`](vectors/capability.json), which the tests assert.
 
-## The node
+Proteus sends the target the caller's `Range`, `If-Range`, `Accept` and `Accept-Encoding`, plus the body and its
+`Content-Type` for methods other than `GET` and `HEAD`. A header the link signs wins over the caller's. The target's
+response headers come back as sent, except `Set-Cookie`, `Alt-Svc` and hop-by-hop headers.
 
-First run generates the secret (`0600`) and opens a blind tunnel
-([OpenTunnel](https://github.com/anomalyco/opentunnel)); the URL stays the same across restarts, and the tunnel never
-sees the traffic. `GET /healthz` returns `ok`.
+### Answers
 
-- `RELAY_SECRET` sets the secret yourself.
-- `PROTEUS_TUNNEL=off` serves `127.0.0.1:8787` (`PORT` to change) to front it yourself.
+Proteus passes the target's answer through. When it refuses, the body is one line of plain text:
+
+| status | body | when |
+| ------ | ---- | ---- |
+| 400 | `malformed`, `bad payload`, `no target`, `bad method`, `bad header`, `body unreadable` | the link or body can't be read |
+| 403 | `bad signature` | the link was signed with another secret |
+| 403 | `expired` | the link is past its `exp` |
+| 403 | `target not allowed` | the target is a private, loopback or link-local address, named in the link, returned by DNS, or reached by a redirect |
+| 403 | `body mismatch` | the body differs from `b` |
+| 405 | `method not allowed` | the method is not in `m`; `Allow` lists the ones that are |
+| 413 | `body too large` | a body checked against `b` is over 8 MiB |
+| 502 | `target unreachable` | Proteus could not reach the target |
+| 504 | `target timed out` | the target went quiet for 60 seconds |
+
+`GET /healthz` answers `ok`.
+
+### Settings
+
+| variable | effect |
+| -------- | ------ |
+| `RELAY_SECRET` | the secret to use; without it, Proteus uses `$XDG_CONFIG_HOME/proteus/secret` (`~/.config/proteus/secret`) and makes one there on first run |
+| `PROTEUS_TUNNEL=off` | serve on `127.0.0.1` with no tunnel, to put your own in front |
+| `PORT` | the local port, `8787` by default |
+| `RUST_LOG` | log detail, `info` by default; logs go to stderr and name each target's host and path, never its query |
+
+The tunnel is [OpenTunnel](https://github.com/anomalyco/opentunnel). TLS ends on your machine, so the tunnel carries
+only encrypted bytes, and the URL stays the same across restarts.
 
 ## Contributing
 
-Issues and PRs welcome. Before a change: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo +nightly fmt`.
+Issues and pull requests are welcome. Before sending a change, run `cargo test`,
+`cargo clippy --all-targets -- -D warnings` and `cargo +nightly fmt`.
 
 ## License
 
-MIT or Apache-2.0, at your option, unless a file says otherwise.
+MIT or Apache-2.0, at your option.
