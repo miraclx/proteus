@@ -2,10 +2,11 @@
 //!
 //! A link names its target, methods, headers and expiry, signed with HMAC-SHA256 under a secret this machine shares
 //! with the signer. Proteus checks the signature, fetches the target from this machine, and streams the response back
-//! as the target sent it, Range requests included. A link that asks for it with `r: "hls"` gets an HLS playlist back
-//! with each entry signed as a link of its own. Proteus fetches public https addresses only: a private, loopback or
-//! link-local address is refused whether the link names it, a DNS answer points at it, a redirect leads to it, or a
-//! playlist lists it.
+//! as the target sent it, Range requests included. A link names one file with `u`, or a folder with `p`, opened as
+//! `/s/<link>/<rest>` ([`folder`]). A link that asks for it with `r` gets an HLS playlist or a DASH manifest back with
+//! each address that would leave Proteus rewritten ([`manifest`]). Proteus fetches public https addresses only: a
+//! private, loopback or link-local address is refused whether the link names it, a DNS answer points at it, a redirect
+//! leads to it, or a manifest lists it.
 
 use core::error::Error as StdError;
 use core::fmt;
@@ -21,8 +22,8 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::Router;
@@ -34,9 +35,14 @@ use hmac::{Hmac, Mac};
 use sha2::Digest as _;
 use zeroize::Zeroizing;
 
-use crate::playlist::Requested;
+use crate::entries::{Grant, Place, Referrer};
+use crate::manifest::Format;
 
-mod playlist;
+mod dash;
+mod entries;
+mod folder;
+mod hls;
+mod manifest;
 
 #[cfg(test)]
 mod main_tests;
@@ -66,7 +72,7 @@ const DEFAULT_PORT: u16 = 8787;
 
 /// Request headers taken from the caller and sent to the target, unless the link signs its own value for one. For a
 /// link that asks for a rewrite, Accept-Encoding goes cut to the codings Proteus can read back
-/// ([`playlist::readable_encodings`]).
+/// ([`manifest::readable_encodings`]).
 static PASS_TO_TARGET: [HeaderName; 4] = [
     header::RANGE,
     header::IF_RANGE,
@@ -199,36 +205,63 @@ async fn run() -> eyre::Result<()> {
     Ok(())
 }
 
-/// The routes: `/healthz` answers `ok`, `/s/<link>` relays a signed link. `/s/<link>/<name>` relays the same link;
-/// the name is not signed and Proteus ignores it, so a client that picks a format by the extension can see one.
+/// The routes: `/healthz` answers `ok`, `/s/<link>` relays a signed link, and `/s/<link>/<rest>` relays it with the
+/// rest of the path: for a folder link, the file to open inside the folder; for a file link, a name Proteus ignores,
+/// so a client that picks a format by the extension can see one.
 fn app(cfg: Arc<Config>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route(
-            "/s/{link}",
+            "/s/{*path}",
             any(
                 |State(cfg): State<Arc<Config>>,
-                 Path(link): Path<String>,
+                 uri: Uri,
                  method: Method,
                  headers: HeaderMap,
                  body: Body| async move {
-                    relay(&cfg, &link, Requested::Bare, method, headers, body).await
-                },
-            ),
-        )
-        .route(
-            "/s/{link}/{name}",
-            any(
-                |State(cfg): State<Arc<Config>>,
-                 Path((link, _name)): Path<(String, String)>,
-                 method: Method,
-                 headers: HeaderMap,
-                 body: Body| async move {
-                    relay(&cfg, &link, Requested::Named, method, headers, body).await
+                    match Asked::parse(&uri) {
+                        Some(asked) => relay(&cfg, asked, method, headers, body).await,
+                        None => answer(Denied::Malformed.status(), Denied::Malformed),
+                    }
                 },
             ),
         )
         .with_state(cfg)
+}
+
+/// How a link was asked for: `/s/<link>`, or `/s/<link>/<rest>`, with the rest of the path and the query exactly as
+/// the client sent them, before anything decodes them.
+#[derive(Clone, Copy, Debug)]
+struct Asked<'a> {
+    link: &'a str,
+    rest: Option<&'a str>,
+    query: Option<&'a str>,
+}
+
+impl<'a> Asked<'a> {
+    fn parse(uri: &'a Uri) -> Option<Self> {
+        let path = uri.path().strip_prefix("/s/")?;
+        let (link, rest) = match path.split_once('/') {
+            Some((link, rest)) => (link, Some(rest)),
+            None => (path, None),
+        };
+        Some(Self {
+            link,
+            rest,
+            query: uri.query(),
+        })
+    }
+
+    /// Where the client stands: the manifest's place, for working out references the client resolves against the
+    /// URL it asked for. A file link's query reaches no one, so only a folder link's is part of it.
+    fn place(&self, truth: url::Url, folder: bool) -> Option<Place> {
+        let mut path = format!("/s/{}", self.link);
+        if let Some(rest) = self.rest {
+            path.push('/');
+            path.push_str(rest);
+        }
+        Place::of(truth, &path, self.query.filter(|_| folder))
+    }
 }
 
 /// Accept connections until the task is dropped, giving each `header_timeout` to send every request's headers.
@@ -487,23 +520,26 @@ fn target_label(target: &url::Url) -> String {
     format!("{host}{port}{}", target.path())
 }
 
-/// Open the link, enforce its signed methods, then fetch and stream the target.
+/// Open the link, find the file it opens for this path, enforce its signed methods, then fetch and stream the target.
 async fn relay(
     cfg: &Config,
-    link: &str,
-    requested: Requested,
+    asked: Asked<'_>,
     method: Method,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let cap = match cfg.secret.open(link) {
-        Ok(cap) => cap,
+    let opened = cfg
+        .secret
+        .open(asked.link)
+        .and_then(|cap| Ok((cap.target(asked.rest, asked.query)?, cap)));
+    let (target, cap) = match opened {
+        Ok(opened) => opened,
         Err(denied) => {
             tracing::warn!(%method, reason = %denied, "refused");
             return answer(denied.status(), denied);
         }
     };
-    let label = target_label(&cap.target);
+    let label = target_label(&target);
     if !cap.methods.contains(&method) {
         tracing::warn!(%method, target = %label, reason = "method not allowed", "refused");
         return method_not_allowed(&cap.methods);
@@ -520,7 +556,7 @@ async fn relay(
         None => reqwest::Body::wrap_stream(body.into_data_stream()),
     };
     let started = Instant::now();
-    let response = forward(cfg, &cap, requested, &method, headers, body, &label).await;
+    let response = forward(cfg, &cap, &target, asked, &method, headers, body, &label).await;
     tracing::info!(
         %method,
         target = %label,
@@ -562,11 +598,16 @@ fn method_not_allowed(methods: &HashSet<Method>) -> Response {
     response
 }
 
-/// Fetch the link's target and stream the response back, forwarding Range and, for body methods, the body.
+/// Fetch the target and stream the response back, forwarding Range and, for body methods, the body.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one request's parts, passed straight through"
+)]
 async fn forward(
     cfg: &Config,
     cap: &Capability,
-    requested: Requested,
+    target: &url::Url,
+    asked: Asked<'_>,
     method: &Method,
     incoming: HeaderMap,
     body: reqwest::Body,
@@ -574,14 +615,14 @@ async fn forward(
 ) -> Response {
     let mut req = cfg
         .client
-        .request(method.clone(), cap.target.clone())
+        .request(method.clone(), target.clone())
         .headers(cap.target_headers(method, &incoming));
     if carries_body(method) {
         req = req.body(body);
     }
     match req.send().await {
         Ok(upstream) => {
-            cap.reply(&cfg.secret, requested, method, upstream, label)
+            cap.reply(&cfg.secret, asked, target, method, upstream, label)
                 .await
         }
         Err(error) => upstream_failed(error, method, label),
@@ -593,12 +634,17 @@ fn carries_body(method: &Method) -> bool {
     method != Method::GET && method != Method::HEAD
 }
 
-/// Read a body that may be a playlist and answer with it rewritten, or with the bytes as they came when it is not
+/// Read a body that may be a manifest and answer with it rewritten, or with the bytes as they came when it is not
 /// one after all.
-async fn relay_playlist(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one answer's parts, passed straight through"
+)]
+async fn relay_manifest(
     secret: &Secret,
     cap: &Capability,
-    requested: Requested,
+    asked: Asked<'_>,
+    format: Format,
     mut upstream: reqwest::Response,
     mut out: HeaderMap,
     method: &Method,
@@ -613,16 +659,24 @@ async fn relay_playlist(
             Ok(None) => break,
             Err(error) => return upstream_failed(error, method, label),
         }
-        if raw.len() > playlist::PLAYLIST_LIMIT {
+        if raw.len() > manifest::LIMIT {
             let read = futures_util::stream::once(core::future::ready(Ok(Bytes::from(raw))));
             let body = Body::from_stream(read.chain(upstream.bytes_stream()));
             return (status, out, body).into_response();
         }
     }
-    let rewritten = playlist::decode(&raw, out.get(header::CONTENT_ENCODING)).and_then(|text| {
-        playlist::rewrite(&text, &base, requested, |entry| {
-            secret.sign(&cap.entry(entry))
-        })
+    let folder = match &cap.scope {
+        Scope::Folder(folder) => Some(folder.clone()),
+        Scope::File(_) => None,
+    };
+    let document = asked.place(base, folder.is_some());
+    let mut referrer = Referrer::new(asked.link, folder, |grant| match grant {
+        Grant::File(file) => secret.sign(&cap.entry(file)),
+        Grant::Folder(folder) => secret.sign(&cap.folder_entry(folder)),
+    });
+    let rewritten = document.and_then(|document| {
+        let text = manifest::decode(&raw, out.get(header::CONTENT_ENCODING))?;
+        format.rewrite(&text, &document, &mut referrer)
     });
     let Some(text) = rewritten else {
         return (status, out, Body::from(raw)).into_response();
@@ -740,10 +794,11 @@ async fn resolve_public(
     Ok(Box::new(public.into_iter()))
 }
 
-/// A verified link: fetch this target, with these headers, by one of these methods, with this exact body when
-/// `body_hash` is set, until `exp`, and pass the answer back as sent unless `rewrite` names a format to rewrite.
+/// A verified link: fetch this file, or a file inside this folder, with these headers, by one of these methods, with
+/// this exact body when `body_hash` is set, until `exp`, and pass the answer back as sent unless `rewrite` names a
+/// format to rewrite.
 struct Capability {
-    target: url::Url,
+    scope: Scope,
     methods: HashSet<Method>,
     headers: HeaderMap,
     body_hash: Option<[u8; 32]>,
@@ -751,27 +806,88 @@ struct Capability {
     rewrite: Option<Rewrite>,
 }
 
-/// A format whose links Proteus rewrites in the target's answer, so the client's next requests come back through
-/// Proteus too. A link names one with `r`; without it, the answer comes back byte for byte as the target sent it.
+/// What a link opens: one file (`u`), or any file inside a folder (`p`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Scope {
+    File(url::Url),
+    Folder(url::Url),
+}
+
+impl Scope {
+    /// The URL the link signs: the file, or the folder.
+    fn signed(&self) -> &url::Url {
+        match self {
+            Self::File(url) | Self::Folder(url) => url,
+        }
+    }
+}
+
+/// The formats whose addresses Proteus rewrites in the target's answer, so the client's next requests come back
+/// through Proteus too. A link names one with `r`, or a list of them; without it, the answer comes back byte for byte
+/// as the target sent it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Rewrite {
-    /// `"hls"`: an HLS playlist comes back with each entry signed as a link of its own ([`playlist`]).
-    Hls,
+struct Rewrite {
+    /// `"hls"`: an HLS playlist ([`hls`]).
+    hls: bool,
+    /// `"dash"`: a DASH manifest ([`dash`]).
+    dash: bool,
 }
 
 impl Rewrite {
-    /// The format an `r` value names. Any other value is refused, so a link never quietly gets less than it asked for.
-    fn parse(r: &str) -> Result<Self, Denied> {
-        match r {
-            "hls" => Ok(Self::Hls),
-            _ => Err(Denied::BadRewrite),
+    #[cfg(test)]
+    const HLS: Self = Self {
+        hls: true,
+        dash: false,
+    };
+    #[cfg(test)]
+    const DASH: Self = Self {
+        hls: false,
+        dash: true,
+    };
+    #[cfg(test)]
+    const BOTH: Self = Self {
+        hls: true,
+        dash: true,
+    };
+
+    /// The formats an `r` names. An empty list, or a name Proteus does not rewrite, is refused, so a link never
+    /// quietly gets less than it asked for.
+    fn parse(r: Names) -> Result<Self, Denied> {
+        let names = r.into_vec();
+        if names.is_empty() {
+            return Err(Denied::BadRewrite);
+        }
+        let mut rewrite = Self {
+            hls: false,
+            dash: false,
+        };
+        for name in names {
+            match name.as_str() {
+                "hls" => rewrite.hls = true,
+                "dash" => rewrite.dash = true,
+                _ => return Err(Denied::BadRewrite),
+            }
+        }
+        Ok(rewrite)
+    }
+
+    /// The `r` that names these formats: one name, or the list of both.
+    fn names(self) -> Names {
+        match (self.hls, self.dash) {
+            (true, true) => Names::Many(vec!["hls".to_string(), "dash".to_string()]),
+            (false, true) => Names::One("dash".to_string()),
+            _ => Names::One("hls".to_string()),
         }
     }
 
-    /// The `r` value that names this format.
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Hls => "hls",
+    /// The format an answer may be in, by its content type or path, among the ones this rewrite covers.
+    fn format(self, paths: [&str; 2], content_type: Option<&HeaderValue>) -> Option<Format> {
+        if self.hls && hls::may_be(paths, content_type) {
+            Some(Format::Hls)
+        } else if self.dash && dash::may_be(paths, content_type) {
+            Some(Format::Dash)
+        } else {
+            None
         }
     }
 }
@@ -785,6 +901,20 @@ static CREDENTIALS: [HeaderName; 3] = [
 ];
 
 impl Capability {
+    /// The file this link opens for the raw rest of the path and query the client asked with: a file link's own
+    /// target, with a one-segment name Proteus ignores, or the file at `<folder><rest>` with the query sent on for a
+    /// folder link. Refused as `bad path`: a file link's name with a `/` in it (it would name a file the link does
+    /// not open), and a folder link with no rest or one that breaks a rule in [`folder`].
+    fn target(&self, rest: Option<&str>, query: Option<&str>) -> Result<url::Url, Denied> {
+        match &self.scope {
+            Scope::File(_) if rest.is_some_and(|name| name.contains('/')) => Err(Denied::BadPath),
+            Scope::File(file) => Ok(file.clone()),
+            Scope::Folder(folder) => rest
+                .and_then(|rest| folder::target(folder, rest, query))
+                .ok_or(Denied::BadPath),
+        }
+    }
+
     /// The headers to send the target: the signed ones, then the caller's [`PASS_TO_TARGET`] (and [`PASS_WITH_BODY`]
     /// for a method that carries a body) where the link signs none. The signed headers win over the caller's (for
     /// example fetch's text/plain content-type on a string body): forwarding both would let the target see a value
@@ -800,7 +930,7 @@ impl Capability {
             }
             // A body Proteus rewrites has to arrive in a coding it can read.
             if name == header::ACCEPT_ENCODING && self.rewrite.is_some() {
-                if let Some(value) = playlist::readable_encodings(incoming.get_all(name)) {
+                if let Some(value) = manifest::readable_encodings(incoming.get_all(name)) {
                     headers.insert(name.clone(), value);
                 }
                 continue;
@@ -813,11 +943,13 @@ impl Capability {
     }
 
     /// The answer for the target's response: its status, its headers less [`HELD_FROM_CLIENT`], and its body as
-    /// sent. Only a link with `rewrite` gets a playlist back rewritten, so its entries are fetched through Proteus too.
+    /// sent. Only a link with `rewrite` gets a manifest back rewritten, so its addresses are fetched through Proteus
+    /// too.
     async fn reply(
         &self,
         secret: &Secret,
-        requested: Requested,
+        asked: Asked<'_>,
+        target: &url::Url,
         method: &Method,
         upstream: reqwest::Response,
         label: &str,
@@ -834,38 +966,63 @@ impl Capability {
             out.entry(header::ACCEPT_RANGES)
                 .or_insert(HeaderValue::from_static("bytes"));
         }
-        let playlist = match self.rewrite {
-            None => false,
-            Some(Rewrite::Hls) => {
-                // Clients ask for a playlist with `Range: bytes=0-`, and a 206 that holds the whole body is the
-                // whole playlist.
-                let whole = status == StatusCode::OK
-                    || (status == StatusCode::PARTIAL_CONTENT
-                        && playlist::covers_whole(out.get(header::CONTENT_RANGE)));
-                let paths = [self.target.path(), upstream.url().path()];
-                whole && playlist::may_be(paths, out.get(header::CONTENT_TYPE))
-            }
-        };
+        let format = self.rewrite.and_then(|rewrite| {
+            // Clients ask for a manifest with `Range: bytes=0-`, and a 206 that holds the whole body is the whole
+            // manifest.
+            let whole = status == StatusCode::OK
+                || (status == StatusCode::PARTIAL_CONTENT
+                    && manifest::covers_whole(out.get(header::CONTENT_RANGE)));
+            let paths = [target.path(), upstream.url().path()];
+            rewrite
+                .format(paths, out.get(header::CONTENT_TYPE))
+                .filter(|_| whole)
+        });
         if method == Method::HEAD {
-            // A rewritten playlist is longer than the one the target measured.
-            if playlist {
+            // A rewritten manifest is longer than the one the target measured.
+            if format.is_some() {
                 out.remove(header::CONTENT_LENGTH);
             }
             return (status, out).into_response();
         }
-        if playlist {
-            return relay_playlist(secret, self, requested, upstream, out, method, label).await;
+        if let Some(format) = format {
+            return relay_manifest(secret, self, asked, format, upstream, out, method, label).await;
         }
         (status, out, Body::from_stream(upstream.bytes_stream())).into_response()
     }
 
-    /// The claim for an entry of this link's playlist: a `GET` of `entry` with this link's headers, expiry and
-    /// rewrite, less [`CREDENTIALS`] when the entry is on another origin. The rewrite carries over so a master
-    /// playlist's variant playlists come back rewritten too. Opening it checks the entry like any target.
-    fn entry(&self, entry: &url::Url) -> Claim {
-        let same_origin = entry.origin() == self.target.origin();
-        let h = self
-            .headers
+    /// The claim for a file a manifest names: a `GET` of `file` with this link's headers, expiry and rewrite, less
+    /// [`CREDENTIALS`] when the file is on another origin. The rewrite carries over so a master playlist's variant
+    /// playlists come back rewritten too. Opening it checks the file like any target.
+    fn entry(&self, file: &url::Url) -> Claim {
+        Claim {
+            u: Some(file.to_string()),
+            p: None,
+            m: None,
+            h: self.inherited_headers(file),
+            exp: self.exp,
+            b: None,
+            r: self.rewrite.map(Rewrite::names),
+        }
+    }
+
+    /// The claim for a folder a manifest names, a DASH `BaseURL` or the folder of a segment template, inheriting like
+    /// [`Capability::entry`].
+    fn folder_entry(&self, folder: &url::Url) -> Claim {
+        Claim {
+            u: None,
+            p: Some(folder.to_string()),
+            m: None,
+            h: self.inherited_headers(folder),
+            exp: self.exp,
+            b: None,
+            r: self.rewrite.map(Rewrite::names),
+        }
+    }
+
+    /// This link's headers as a claim writes them, less [`CREDENTIALS`] when `to` is on another origin.
+    fn inherited_headers(&self, to: &url::Url) -> BTreeMap<String, String> {
+        let same_origin = to.origin() == self.scope.signed().origin();
+        self.headers
             .iter()
             .filter(|(name, _)| same_origin || !CREDENTIALS.contains(name))
             // The inverse of `parse_headers`: each byte back to the character up to U+00FF it came from.
@@ -873,15 +1030,7 @@ impl Capability {
                 let value = value.as_bytes().iter().map(|&byte| char::from(byte));
                 (name.as_str().to_string(), value.collect())
             })
-            .collect();
-        Claim {
-            u: entry.to_string(),
-            m: None,
-            h,
-            exp: self.exp,
-            b: None,
-            r: self.rewrite.map(|rewrite| rewrite.as_str().to_string()),
-        }
+            .collect()
     }
 }
 
@@ -904,6 +1053,10 @@ enum Denied {
     BadHeader,
     #[error("bad rewrite")]
     BadRewrite,
+    #[error("bad prefix")]
+    BadPrefix,
+    #[error("bad path")]
+    BadPath,
     #[error("unknown field")]
     UnknownField,
     #[error("target not allowed")]
@@ -913,8 +1066,8 @@ enum Denied {
 }
 
 impl Denied {
-    /// The HTTP status for this refusal: a link that cannot be read is a bad request (400); a readable link this
-    /// node will not honour (wrong secret, past its expiry, a target it refuses) is forbidden (403).
+    /// The HTTP status for this refusal: a link or path that cannot be read is a bad request (400); a readable link
+    /// this node will not honour (wrong secret, past its expiry, a target it refuses) is forbidden (403).
     fn status(&self) -> StatusCode {
         match self {
             Denied::BadSignature
@@ -927,22 +1080,29 @@ impl Denied {
             | Denied::BadMethod
             | Denied::BadHeader
             | Denied::BadRewrite
+            | Denied::BadPrefix
+            | Denied::BadPath
             | Denied::UnknownField => StatusCode::BAD_REQUEST,
         }
     }
 }
 
-/// The signed body of a link, exactly as the signer writes it, and as Proteus writes one for a playlist entry. The
-/// headers are ordered, so the same entry always gets the same link and a client sees it as the same segment. A field
-/// Proteus does not know is refused: a signed link it cannot fully read must not grant more than the signer meant.
+/// The signed body of a link, exactly as the signer writes it, and as Proteus writes one for an address in a
+/// manifest. The headers are ordered, so the same entry always gets the same link and a client sees it as the same
+/// segment. A field Proteus does not know is refused: a signed link it cannot fully read must not grant more than the
+/// signer meant.
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Claim {
-    /// Target URL.
-    u: String,
+    /// The target URL: one file. A claim has this or `p`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    u: Option<String>,
+    /// A folder URL ending in `/`: any file inside it, opened as `/s/<link>/<rest>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    p: Option<String>,
     /// Method(s) the signer allows; absent means GET.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    m: Option<Methods>,
+    m: Option<Names>,
     /// Headers to send to the target, e.g. {"Referer": "https://..."}.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     h: BTreeMap<String, String>,
@@ -952,22 +1112,32 @@ struct Claim {
     /// base64url (no padding) SHA-256 of the exact request body; absent means any body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     b: Option<String>,
-    /// The format whose links to rewrite in the answer, `"hls"`; absent means the answer comes back as sent.
+    /// The format(s) whose addresses to rewrite in the answer, `"hls"`, `"dash"` or a list; absent means the answer
+    /// comes back as sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    r: Option<String>,
+    r: Option<Names>,
 }
 
-/// A link allows one method or several.
+/// One name or a list of them, as `m` and `r` take.
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(untagged)]
-enum Methods {
+enum Names {
     One(String),
     Many(Vec<String>),
 }
 
+impl Names {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(one) => vec![one],
+            Self::Many(many) => many,
+        }
+    }
+}
+
 impl Claim {
     /// Every field a claim may carry.
-    const FIELDS: [&str; 6] = ["u", "m", "h", "exp", "b", "r"];
+    const FIELDS: [&str; 7] = ["u", "p", "m", "h", "exp", "b", "r"];
 
     /// Why a signed body is not a claim: a field Proteus does not know, else a body it cannot read.
     fn refusal(json: &[u8]) -> Denied {
@@ -984,36 +1154,58 @@ impl Claim {
         }
     }
 
-    /// Check the expiry, then parse and vet the target, methods, headers, body hash and rewrite.
+    /// Check the expiry, then parse and vet the target or folder, methods, headers, body hash and rewrite. A folder
+    /// link reads only: `GET` and `HEAD`, no body.
     fn into_capability(self) -> Result<Capability, Denied> {
         if self.exp.is_some_and(|exp| now_secs() > exp) {
             return Err(Denied::Expired);
         }
-        if self.u.is_empty() {
-            return Err(Denied::NoTarget);
-        }
-        let target = url::Url::parse(&self.u).map_err(|_| Denied::TargetNotAllowed)?;
-        if !reachable(&target) {
-            return Err(Denied::TargetNotAllowed);
+        let scope = match (self.u, self.p) {
+            (Some(_), Some(_)) => return Err(Denied::BadPayload),
+            (None, None) => return Err(Denied::NoTarget),
+            (Some(u), None) => {
+                if u.is_empty() {
+                    return Err(Denied::NoTarget);
+                }
+                let target = url::Url::parse(&u).map_err(|_| Denied::TargetNotAllowed)?;
+                if !reachable(&target) {
+                    return Err(Denied::TargetNotAllowed);
+                }
+                Scope::File(target)
+            }
+            (None, Some(p)) => {
+                if p.is_empty() {
+                    return Err(Denied::NoTarget);
+                }
+                Scope::Folder(folder::prefix(&p)?)
+            }
+        };
+        let methods = parse_methods(self.m)?;
+        if let Scope::Folder(_) = scope {
+            if methods
+                .iter()
+                .any(|method| method != Method::GET && method != Method::HEAD)
+            {
+                return Err(Denied::BadMethod);
+            }
+            if self.b.is_some() {
+                return Err(Denied::BadPayload);
+            }
         }
         Ok(Capability {
-            target,
-            methods: parse_methods(self.m)?,
+            scope,
+            methods,
             headers: parse_headers(self.h)?,
             body_hash: self.b.as_deref().map(parse_body_hash).transpose()?,
             exp: self.exp,
-            rewrite: self.r.as_deref().map(Rewrite::parse).transpose()?,
+            rewrite: self.r.map(Rewrite::parse).transpose()?,
         })
     }
 }
 
 /// The methods a link allows, uppercased. Absent means GET, and GET always brings HEAD with it.
-fn parse_methods(m: Option<Methods>) -> Result<HashSet<Method>, Denied> {
-    let raw = match m {
-        None => vec!["GET".to_string()],
-        Some(Methods::One(one)) => vec![one],
-        Some(Methods::Many(many)) => many,
-    };
+fn parse_methods(m: Option<Names>) -> Result<HashSet<Method>, Denied> {
+    let raw = m.map_or_else(|| vec!["GET".to_string()], Names::into_vec);
     let mut methods = raw
         .into_iter()
         .map(|name| {

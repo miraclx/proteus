@@ -2,6 +2,23 @@
 
 All notable changes to Proteus, newest first.
 
+## v0.3.0
+
+One link relays a whole stream: sign the folder it lives in, and Proteus rewrites only the entries that would leave it.
+
+### New
+- **Folder links.** A link signed with `p`, a folder URL ending in `/`, opens any file in that folder as `/s/<link>/<path>`, with the caller's query passed on. An HLS stream whose entries sit next to its playlist, or a DASH manifest whose segment templates the client fills in, plays through one link with no rewriting at all. A folder link takes `GET` and `HEAD` only.
+- **A folder link holds to its folder.** The path is checked as the caller sent it, before anything decodes it: a `.` or `..` segment, a `;` or backslash, a byte outside visible ASCII, or a percent-encoded `.`, `/`, `\`, `;`, `%` or control character gets 400 `bad path`. The file it opens must then be on the folder's host and port, under the folder's path.
+- **`r: "dash"` rewrites DASH manifests.** `BaseURL`, `Location`, segment templates, `SegmentURL` and `sourceURL` are rewritten like HLS entries; a template or `BaseURL` folder becomes a folder link for its folder, since the client builds each segment's address itself.
+- **`r` takes a list.** `r: ["hls", "dash"]` rewrites either format.
+- **`bad prefix` and `bad path`.** A `p` that is not a folder Proteus can open gets 400 `bad prefix`; a path it won't open gets 400 `bad path`.
+- **Two more test vectors** in `vectors/capability.json`, folder links with `r`.
+
+### Changed
+- **Through a folder link, `r` rewrites only what would leave the folder.** An entry stays as written when the caller resolves it back through the same link to the same file. An entry elsewhere, one from `/`, and every entry of a manifest the target redirected out of the folder are rewritten; an entry inside the folder written as a full URL becomes a path through the same link. Through a link with `u`, `r` still rewrites every entry.
+- **A name on a `u` link is one segment.** `/s/<link>/a/b` gets 400 `bad path`, where v0.2.0 answered 404.
+- **A claim with neither `u` nor `p`** gets 400 `no target`, where v0.2.0 answered `bad payload`.
+
 ## v0.2.0
 
 Proteus hands back what the target sent, byte for byte, and rewrites a playlist only when the link asks.

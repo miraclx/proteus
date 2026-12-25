@@ -14,5 +14,15 @@
     "secret": "example-secret-for-the-proteus-test-vectors",
     "payload": "{\"u\":\"https://example.com/live/master.m3u8\",\"r\":\"hls\",\"exp\":4102444800}",
     "capability": "eyJ1IjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9saXZlL21hc3Rlci5tM3U4IiwiciI6ImhscyIsImV4cCI6NDEwMjQ0NDgwMH0.afAy2SCCuzXpmyCkTlu9akOF8odEFF_JDoY5djEQKO0"
+  },
+  {
+    "secret": "example-secret-for-the-proteus-test-vectors",
+    "payload": "{\"p\":\"https://example.com/show/\",\"h\":{\"Referer\":\"https://example.com/\"},\"r\":\"hls\",\"exp\":4102444800}",
+    "capability": "eyJwIjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9zaG93LyIsImgiOnsiUmVmZXJlciI6Imh0dHBzOi8vZXhhbXBsZS5jb20vIn0sInIiOiJobHMiLCJleHAiOjQxMDI0NDQ4MDB9.Ls9cszqQ5VFuvwj8TxWcv6QJg6Ts6RmqKrPqMUbqojE"
+  },
+  {
+    "secret": "example-secret-for-the-proteus-test-vectors",
+    "payload": "{\"p\":\"https://example.com/dash/\",\"r\":[\"hls\",\"dash\"],\"exp\":4102444800}",
+    "capability": "eyJwIjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9kYXNoLyIsInIiOlsiaGxzIiwiZGFzaCJdLCJleHAiOjQxMDI0NDQ4MDB9.FFLkcFpvVEkCfOuLahspve-48FPb-f-s_ezK4Uo0nDU"
   }
 ]
