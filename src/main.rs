@@ -415,7 +415,7 @@ impl Secret {
         let json = URL_SAFE_NO_PAD
             .decode(body)
             .map_err(|_| Denied::BadPayload)?;
-        let claim: Claim = serde_json::from_slice(&json).map_err(|_| Denied::BadPayload)?;
+        let claim: Claim = serde_json::from_slice(&json).map_err(|_| Claim::refusal(&json))?;
         claim.into_capability()
     }
 
@@ -904,6 +904,8 @@ enum Denied {
     BadHeader,
     #[error("bad rewrite")]
     BadRewrite,
+    #[error("unknown field")]
+    UnknownField,
     #[error("target not allowed")]
     TargetNotAllowed,
     #[error("body mismatch")]
@@ -924,14 +926,17 @@ impl Denied {
             | Denied::NoTarget
             | Denied::BadMethod
             | Denied::BadHeader
-            | Denied::BadRewrite => StatusCode::BAD_REQUEST,
+            | Denied::BadRewrite
+            | Denied::UnknownField => StatusCode::BAD_REQUEST,
         }
     }
 }
 
 /// The signed body of a link, exactly as the signer writes it, and as Proteus writes one for a playlist entry. The
-/// headers are ordered, so the same entry always gets the same link and a client sees it as the same segment.
+/// headers are ordered, so the same entry always gets the same link and a client sees it as the same segment. A field
+/// Proteus does not know is refused: a signed link it cannot fully read must not grant more than the signer meant.
 #[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 struct Claim {
     /// Target URL.
     u: String,
@@ -961,6 +966,24 @@ enum Methods {
 }
 
 impl Claim {
+    /// Every field a claim may carry.
+    const FIELDS: [&str; 6] = ["u", "m", "h", "exp", "b", "r"];
+
+    /// Why a signed body is not a claim: a field Proteus does not know, else a body it cannot read.
+    fn refusal(json: &[u8]) -> Denied {
+        let fields = serde_json::from_slice::<BTreeMap<String, serde::de::IgnoredAny>>(json);
+        match fields {
+            Ok(fields)
+                if fields
+                    .keys()
+                    .any(|name| !Self::FIELDS.contains(&name.as_str())) =>
+            {
+                Denied::UnknownField
+            }
+            _ => Denied::BadPayload,
+        }
+    }
+
     /// Check the expiry, then parse and vet the target, methods, headers, body hash and rewrite.
     fn into_capability(self) -> Result<Capability, Denied> {
         if self.exp.is_some_and(|exp| now_secs() > exp) {

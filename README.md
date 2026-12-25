@@ -85,9 +85,9 @@ $ curl -s "$playlist" | head -3
 url_0/193039199_mp4_h264_aac_hd_7.m3u8
 ```
 
-To stream every variant and segment through Proteus as well, add `r: "hls"` to the link. Proteus then signs each
-entry in the playlist as a link of its own, and each of those links carries the `r` on, so the variant playlists come
-back signed too:
+To stream every variant and segment through Proteus as well, add `r: "hls"` to the link. When the answer is a
+playlist, served as an HLS type or from a path ending in `.m3u8` or `.m3u`, Proteus signs each entry in it as a link of
+its own, and each of those links carries the `r` on, so the variant playlists come back signed too:
 
 ```js
 const stream = `${url}/s/${sign(secret, { u: "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8", r: "hls" })}/stream.m3u8`;
@@ -146,6 +146,8 @@ A link is `<url>/s/<body>.<sig>`. `body` is the base64url of a JSON object, and 
 | `b` | base64url SHA-256 of the exact request body; any other body is refused before the target is contacted |
 | `r` | `"hls"` to get an HLS playlist back with its entries signed as links of their own; absent means the answer comes back as sent |
 
+A link with any other field is refused, so a link never grants more than its signer meant.
+
 ```js
 import { createHash, createHmac } from "node:crypto";
 
@@ -187,7 +189,7 @@ Proteus passes the target's answer through. When it refuses, the body is one lin
 
 | status | body | when |
 | ------ | ---- | ---- |
-| 400 | `malformed`, `bad payload`, `no target`, `bad method`, `bad header`, `bad rewrite`, `body unreadable` | the link or body can't be read, the link signs a header it can't, or its `r` names a format Proteus does not rewrite |
+| 400 | `malformed`, `bad payload`, `unknown field`, `no target`, `bad method`, `bad header`, `bad rewrite`, `body unreadable` | the link or body can't be read, the link carries a field Proteus does not know or signs a header it can't, or its `r` names a format Proteus does not rewrite |
 | 403 | `bad signature` | the link was signed with another secret |
 | 403 | `expired` | the link is past its `exp` |
 | 403 | `target not allowed` | the target is a private, loopback or link-local address, named in the link, returned by DNS, or reached by a redirect |

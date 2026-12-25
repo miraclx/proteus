@@ -8,6 +8,7 @@ Proteus hands back what the target sent, byte for byte, and rewrites a playlist 
 
 ### Changed
 - **Answers come back as sent.** A playlist, by its content type or a `.m3u8` or `.m3u` path, comes back byte for byte like any other answer, `Content-Length` included, and the caller's `Accept-Encoding` reaches the target whole. A link signed for v0.1.0 that relied on its playlist coming back rewritten now needs `r: "hls"`.
+- **A field Proteus does not know is refused.** A link whose claim carries anything beyond `u`, `m`, `h`, `exp`, `b` and `r` gets 400 `unknown field`, so a link never grants more than its signer meant. Earlier builds ignored such a field.
 
 ### New
 - **`r: "hls"` relays an HLS stream whole.** A link signed with it gets its playlist back with each entry signed as a link of its own, and each entry's link carries the `r` on, so a master playlist's variants come back rewritten too.

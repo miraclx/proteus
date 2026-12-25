@@ -462,9 +462,42 @@ fn an_r_naming_no_format_proteus_rewrites_is_refused() {
 }
 
 #[test]
-fn a_field_proteus_does_not_know_is_ignored() {
-    let link = mint(SECRET, r#"{"u":"https://example.com/a","later":"x"}"#);
-    assert!(secret(SECRET).open(&link).is_ok());
+fn a_field_proteus_does_not_know_is_refused() {
+    for json in [
+        r#"{"u":"https://example.com/a","later":"x"}"#,
+        r#"{"u":"https://example.com/a","later":null}"#,
+        r#"{"u":"https://example.com/a","U":"https://example.com/b"}"#,
+        r#"{"u":"https://example.com/a","m":7,"later":"x"}"#,
+    ] {
+        assert_eq!(
+            denied(SECRET, &mint(SECRET, json)),
+            Denied::UnknownField,
+            "{json}"
+        );
+    }
+}
+
+#[test]
+fn every_field_a_claim_writes_is_one_it_knows() {
+    let claim = super::Claim {
+        u: "https://example.com/a".to_string(),
+        m: Some(Methods::One("GET".to_string())),
+        h: [("Referer".to_string(), "https://p.example/".to_string())].into(),
+        exp: Some(1),
+        b: Some(body_hash(b"x")),
+        r: Some("hls".to_string()),
+    };
+    let written = serde_json::to_value(&claim).unwrap();
+    let mut names: Vec<&str> = written
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let mut known = super::Claim::FIELDS.to_vec();
+    names.sort_unstable();
+    known.sort_unstable();
+    assert_eq!(names, known);
 }
 
 /// The capability a playlist link opens to, and the entry link Proteus would write for `entry` in its playlist.
@@ -837,6 +870,13 @@ async fn the_http_surface_answers_plainly() {
             "",
             400,
             "bad rewrite\n",
+        ),
+        (
+            Method::GET,
+            link(r#"{"u":"https://example.com/","later":"x"}"#),
+            "",
+            400,
+            "unknown field\n",
         ),
         (
             Method::GET,
