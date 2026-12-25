@@ -1,8 +1,8 @@
-//! HLS playlists through Proteus. A player resolves each address in a playlist against the playlist's own URL, so a
-//! relayed playlist left as sent would send the player to the target directly, or to a path Proteus does not serve.
+//! HLS playlists through Proteus. A client resolves each address in a playlist against the playlist's own URL, so a
+//! relayed playlist left as sent would send the client to the target directly, or to a path Proteus does not serve.
 //! Proteus rewrites every http and https address in a playlist into a link of its own, written relative to the
-//! playlist's link, so the player's next request comes back through Proteus wherever Proteus is mounted. Each entry's
-//! link ends in the entry's own file name, for players that pick a format by the extension.
+//! playlist's link, so the client's next request comes back through Proteus wherever Proteus is mounted. Each entry's
+//! link ends in the entry's own file name, for clients that pick a format by the extension.
 
 use std::io::Read as _;
 
@@ -184,7 +184,7 @@ impl<F: FnMut(&url::Url) -> String> Entries<'_, F> {
     }
 
     /// The reference to one address's Proteus link, relative to the playlist's link, or `None` for a scheme a
-    /// player does not fetch over HTTP.
+    /// client does not fetch over HTTP.
     fn reference(&mut self, address: &str) -> Option<String> {
         let target = self.base.join(address).ok()?;
         if !matches!(target.scheme(), "http" | "https") {

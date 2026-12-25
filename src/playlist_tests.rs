@@ -59,7 +59,7 @@ fn uri_attributes_are_rewritten_and_other_attributes_kept() {
 }
 
 #[test]
-fn addresses_a_player_does_not_fetch_over_http_stay_as_they_are() {
+fn addresses_a_client_does_not_fetch_over_http_stay_as_they_are() {
     let text = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key-id\"\n#EXT-X-SESSION-DATA:DATA-ID=\"x\",URI=\"data:text/plain,hi\"\n";
     assert_eq!(rewritten(text), text);
 }

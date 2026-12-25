@@ -198,7 +198,7 @@ async fn run() -> eyre::Result<()> {
 }
 
 /// The routes: `/healthz` answers `ok`, `/s/<link>` relays a signed link. `/s/<link>/<name>` relays the same link;
-/// the name is not signed and Proteus ignores it, so a player that picks a format by the extension can see one.
+/// the name is not signed and Proteus ignores it, so a client that picks a format by the extension can see one.
 fn app(cfg: Arc<Config>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -611,13 +611,13 @@ async fn forward(
             out.append(name.clone(), value.clone());
         }
     }
-    // A 206 proves the target serves ranges; say so for players that look for the header before they seek.
+    // A 206 proves the target serves ranges; say so for clients that look for the header before they seek.
     if status == StatusCode::PARTIAL_CONTENT {
         out.entry(header::ACCEPT_RANGES)
             .or_insert(HeaderValue::from_static("bytes"));
     }
     let paths = [cap.target.path(), upstream.url().path()];
-    // Players ask for a playlist with `Range: bytes=0-`, and a 206 that holds the whole body is the whole playlist.
+    // Clients ask for a playlist with `Range: bytes=0-`, and a 206 that holds the whole body is the whole playlist.
     let whole = status == StatusCode::OK
         || (status == StatusCode::PARTIAL_CONTENT
             && playlist::covers_whole(out.get(header::CONTENT_RANGE)));
@@ -867,7 +867,7 @@ impl Denied {
 }
 
 /// The signed body of a link, exactly as the signer writes it, and as Proteus writes one for a playlist entry. The
-/// headers are ordered, so the same entry always gets the same link and a player sees it as the same segment.
+/// headers are ordered, so the same entry always gets the same link and a client sees it as the same segment.
 #[derive(serde::Deserialize, serde::Serialize)]
 struct Claim {
     /// Target URL.

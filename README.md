@@ -44,7 +44,7 @@ Same server, same question, and the website now sees the Proteus machine.
 Some sites also want a header your app can't send. Sign it into the link and Proteus sends it:
 
 ```js
-const link = `${url}/s/${sign(secret, { u: "https://httpbin.org/headers", h: { Referer: "https://player.example/" } })}`;
+const link = `${url}/s/${sign(secret, { u: "https://httpbin.org/headers", h: { Referer: "https://app.example/" } })}`;
 ```
 
 ```
@@ -53,12 +53,12 @@ $ curl "$link"
   "headers": {
     "Accept": "*/*",
     "Host": "httpbin.org",
-    "Referer": "https://player.example/"
+    "Referer": "https://app.example/"
   }
 }
 ```
 
-Range requests pass through, so a video player can seek. Ask for the first 100 bytes of a 1 KiB file:
+Range requests pass through, so a client can resume or seek. Ask for the first 100 bytes of a 1 KiB file:
 
 ```js
 const clip = `${url}/s/${sign(secret, { u: "https://httpbin.org/range/1024" })}`;
@@ -69,9 +69,9 @@ $ curl -s -r 0-99 -o /dev/null -w '%{http_code} %{size_download}\n' "$clip"
 206 100
 ```
 
-## Stream a whole playlist
+## Relay a whole playlist
 
-Sign an HLS playlist and the stream plays through Proteus, every variant and segment of it. Proteus signs each entry
+Sign an HLS playlist and every variant and segment of it comes through Proteus. Proteus signs each entry
 in the playlist as a link of its own:
 
 ```js
@@ -87,15 +87,15 @@ $ ffprobe -v error -select_streams v -show_entries stream=height -of csv=p=0 "$s
 1080
 ```
 
-The `/stream.m3u8` on the end is a [name](#links) for players that look for an extension.
+The `/stream.m3u8` on the end is a [name](#links) for clients that look for an extension.
 
-A DASH manifest passes through unchanged, so its segments load from their own host. When a player needs Proteus for
-every request, relay the stream's HLS or MP4 form.
+A DASH manifest passes through unchanged, so its segments load from their own host. When every request has to go
+through Proteus, relay the HLS or MP4 form.
 
 ## Why a link
 
-A link opens anywhere a URL goes. Video players, TV apps and webhook fields take a URL and nothing else, so a signed
-link works in all of them.
+A link opens anywhere a URL goes. Webhook fields, feed readers, media apps and `curl` take a URL and nothing else, so
+a signed link works in all of them.
 
 Headers travel inside the link, so the app that opens it needs no way to set them.
 
@@ -144,7 +144,7 @@ export function sign(secret, claim) {
 Any language reproduces [`vectors/capability.json`](vectors/capability.json), which the tests assert.
 
 A link may end in `/<name>`, such as `<url>/s/<body>.<sig>/video.m3u8`. Proteus ignores the name; it is there for
-players that pick a format by the extension.
+clients that pick a format by the extension.
 
 A body is signed by its hash. This link runs this one search and nothing else:
 
