@@ -9,7 +9,7 @@ use core::error::Error as StdError;
 use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::time::Duration;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -27,9 +27,14 @@ use axum::Router;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use eyre::WrapErr as _;
+use futures_util::StreamExt as _;
 use hmac::{Hmac, Mac};
 use sha2::Digest as _;
 use zeroize::Zeroizing;
+
+use crate::playlist::Requested;
+
+mod playlist;
 
 #[cfg(test)]
 mod main_tests;
@@ -190,11 +195,35 @@ async fn run() -> eyre::Result<()> {
     Ok(())
 }
 
-/// The routes: `/healthz` answers `ok`, `/s/<link>` relays a signed link.
+/// The routes: `/healthz` answers `ok`, `/s/<link>` relays a signed link. `/s/<link>/<name>` relays the same link;
+/// the name is not signed and Proteus ignores it, so a player that picks a format by the extension can see one.
 fn app(cfg: Arc<Config>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route("/s/{link}", any(relay))
+        .route(
+            "/s/{link}",
+            any(
+                |State(cfg): State<Arc<Config>>,
+                 Path(link): Path<String>,
+                 method: Method,
+                 headers: HeaderMap,
+                 body: Body| async move {
+                    relay(&cfg, &link, Requested::Bare, method, headers, body).await
+                },
+            ),
+        )
+        .route(
+            "/s/{link}/{name}",
+            any(
+                |State(cfg): State<Arc<Config>>,
+                 Path((link, _name)): Path<(String, String)>,
+                 method: Method,
+                 headers: HeaderMap,
+                 body: Body| async move {
+                    relay(&cfg, &link, Requested::Named, method, headers, body).await
+                },
+            ),
+        )
         .with_state(cfg)
 }
 
@@ -386,6 +415,19 @@ impl Secret {
         claim.into_capability()
     }
 
+    /// The link for a claim, `<body>.<sig>`, made the way any signer makes one.
+    fn sign(&self, claim: &Claim) -> String {
+        let json = serde_json::to_vec(claim)
+            .expect("a claim is strings and integers, which always serialize");
+        let body = URL_SAFE_NO_PAD.encode(json);
+        let mut mac = self.mac();
+        mac.update(body.as_bytes());
+        format!(
+            "{body}.{}",
+            URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+        )
+    }
+
     fn mac(&self) -> Hmac<sha2::Sha256> {
         Hmac::new_from_slice(&self.0).expect("hmac accepts a key of any length")
     }
@@ -443,13 +485,14 @@ fn target_label(target: &url::Url) -> String {
 
 /// Open the link, enforce its signed methods, then fetch and stream the target.
 async fn relay(
-    State(cfg): State<Arc<Config>>,
+    cfg: &Config,
+    link: &str,
+    requested: Requested,
     method: Method,
-    Path(link): Path<String>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let cap = match cfg.secret.open(&link) {
+    let cap = match cfg.secret.open(link) {
         Ok(cap) => cap,
         Err(denied) => {
             tracing::warn!(%method, reason = %denied, "refused");
@@ -473,7 +516,7 @@ async fn relay(
         None => reqwest::Body::wrap_stream(body.into_data_stream()),
     };
     let started = Instant::now();
-    let response = forward(&cfg.client, cap, &method, headers, body, &label).await;
+    let response = forward(cfg, &cap, requested, &method, headers, body, &label).await;
     tracing::info!(
         %method,
         target = %label,
@@ -515,10 +558,12 @@ fn method_not_allowed(methods: &HashSet<Method>) -> Response {
     response
 }
 
-/// Fetch the link's target and stream the response back, forwarding Range and, for body methods, the body.
+/// Fetch the link's target and stream the response back, forwarding Range and, for body methods, the body. An HLS
+/// playlist comes back rewritten so its entries are fetched through Proteus too ([`playlist`]).
 async fn forward(
-    client: &reqwest::Client,
-    cap: Capability,
+    cfg: &Config,
+    cap: &Capability,
+    requested: Requested,
     method: &Method,
     incoming: HeaderMap,
     body: reqwest::Body,
@@ -527,7 +572,7 @@ async fn forward(
     let carries_body = method != Method::GET && method != Method::HEAD;
     // The signed headers win over the caller's (for example fetch's text/plain content-type on a string body):
     // forwarding both would let the target see a value the signature did not cover.
-    let mut headers = cap.headers;
+    let mut headers = cap.headers.clone();
     let passed = PASS_TO_TARGET
         .iter()
         .chain(PASS_WITH_BODY.iter().filter(|_| carries_body));
@@ -535,29 +580,27 @@ async fn forward(
         if headers.contains_key(name) {
             continue;
         }
+        if name == header::ACCEPT_ENCODING {
+            if let Some(value) = playlist::readable_encodings(incoming.get_all(name)) {
+                headers.insert(name.clone(), value);
+            }
+            continue;
+        }
         for value in incoming.get_all(name) {
             headers.append(name.clone(), value.clone());
         }
     }
-    let mut req = client.request(method.clone(), cap.target).headers(headers);
+    let mut req = cfg
+        .client
+        .request(method.clone(), cap.target.clone())
+        .headers(headers);
     if carries_body {
         req = req.body(body);
     }
 
     let upstream = match req.send().await {
         Ok(upstream) => upstream,
-        Err(error) => {
-            let error = error.without_url();
-            let (status, reason) = if caused_by::<Blocked>(&error) {
-                (StatusCode::FORBIDDEN, Denied::TargetNotAllowed.to_string())
-            } else if error.is_timeout() {
-                (StatusCode::GATEWAY_TIMEOUT, "target timed out".to_string())
-            } else {
-                (StatusCode::BAD_GATEWAY, "target unreachable".to_string())
-            };
-            tracing::warn!(%method, target = %label, %reason, error = %Chain(&error), "failed");
-            return answer(status, reason);
-        }
+        Err(error) => return upstream_failed(error, method, label),
     };
     let status = upstream.status();
     let mut out = HeaderMap::with_capacity(upstream.headers().len());
@@ -571,10 +614,83 @@ async fn forward(
         out.entry(header::ACCEPT_RANGES)
             .or_insert(HeaderValue::from_static("bytes"));
     }
+    let paths = [cap.target.path(), upstream.url().path()];
+    // Players ask for a playlist with `Range: bytes=0-`, and a 206 that holds the whole body is the whole playlist.
+    let whole = status == StatusCode::OK
+        || (status == StatusCode::PARTIAL_CONTENT
+            && playlist::covers_whole(out.get(header::CONTENT_RANGE)));
+    let playlist = whole && playlist::may_be(paths, out.get(header::CONTENT_TYPE));
     if method == Method::HEAD {
+        // A rewritten playlist is longer than the one the target measured.
+        if playlist {
+            out.remove(header::CONTENT_LENGTH);
+        }
         return (status, out).into_response();
     }
+    if playlist {
+        return relay_playlist(&cfg.secret, cap, requested, upstream, out, method, label).await;
+    }
     (status, out, Body::from_stream(upstream.bytes_stream())).into_response()
+}
+
+/// Read a body that may be a playlist and answer with it rewritten, or with the bytes as they came when it is not
+/// one after all.
+async fn relay_playlist(
+    secret: &Secret,
+    cap: &Capability,
+    requested: Requested,
+    mut upstream: reqwest::Response,
+    mut out: HeaderMap,
+    method: &Method,
+    label: &str,
+) -> Response {
+    let status = upstream.status();
+    let base = upstream.url().clone();
+    let mut raw = Vec::new();
+    loop {
+        match upstream.chunk().await {
+            Ok(Some(chunk)) => raw.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Err(error) => return upstream_failed(error, method, label),
+        }
+        if raw.len() > playlist::PLAYLIST_LIMIT {
+            let read = futures_util::stream::once(core::future::ready(Ok(Bytes::from(raw))));
+            let body = Body::from_stream(read.chain(upstream.bytes_stream()));
+            return (status, out, body).into_response();
+        }
+    }
+    let rewritten = playlist::decode(&raw, out.get(header::CONTENT_ENCODING)).and_then(|text| {
+        playlist::rewrite(&text, &base, requested, |entry| {
+            secret.sign(&cap.entry(entry))
+        })
+    });
+    let Some(text) = rewritten else {
+        return (status, out, Body::from(raw)).into_response();
+    };
+    // The rewritten text is a new body: its length, encoding and byte ranges are no longer the target's.
+    for name in [
+        header::CONTENT_LENGTH,
+        header::CONTENT_ENCODING,
+        header::CONTENT_RANGE,
+        header::ACCEPT_RANGES,
+    ] {
+        out.remove(name);
+    }
+    (StatusCode::OK, out, Body::from(text)).into_response()
+}
+
+/// The answer for a request to the target that failed: refused, timed out, or unreachable.
+fn upstream_failed(error: reqwest::Error, method: &Method, label: &str) -> Response {
+    let error = error.without_url();
+    let (status, reason) = if caused_by::<Blocked>(&error) {
+        (StatusCode::FORBIDDEN, Denied::TargetNotAllowed.to_string())
+    } else if error.is_timeout() {
+        (StatusCode::GATEWAY_TIMEOUT, "target timed out".to_string())
+    } else {
+        (StatusCode::BAD_GATEWAY, "target unreachable".to_string())
+    };
+    tracing::warn!(%method, target = %label, %reason, error = %Chain(&error), "failed");
+    answer(status, reason)
 }
 
 /// A target refused after the link was opened: a DNS answer or a redirect that leads somewhere private.
@@ -665,12 +781,46 @@ async fn resolve_public(
 }
 
 /// A verified link: fetch this target, with these headers, by one of these methods, with this exact body when
-/// `body_hash` is set.
+/// `body_hash` is set, until `exp`.
 struct Capability {
     target: url::Url,
     methods: HashSet<Method>,
     headers: HeaderMap,
     body_hash: Option<[u8; 32]>,
+    exp: Option<i64>,
+}
+
+/// Headers that carry the signer's credentials for the link's own target. An entry on another origin goes without
+/// them, as it would through a redirect or in a browser.
+static CREDENTIALS: [HeaderName; 3] = [
+    header::AUTHORIZATION,
+    header::COOKIE,
+    header::PROXY_AUTHORIZATION,
+];
+
+impl Capability {
+    /// The claim for an entry of this link's playlist: a `GET` of `entry` with this link's headers and expiry, less
+    /// [`CREDENTIALS`] when the entry is on another origin. Opening it checks the entry like any target.
+    fn entry(&self, entry: &url::Url) -> Claim {
+        let same_origin = entry.origin() == self.target.origin();
+        let h = self
+            .headers
+            .iter()
+            .filter(|(name, _)| same_origin || !CREDENTIALS.contains(name))
+            // The inverse of `parse_headers`: each byte back to the character up to U+00FF it came from.
+            .map(|(name, value)| {
+                let value = value.as_bytes().iter().map(|&byte| char::from(byte));
+                (name.as_str().to_string(), value.collect())
+            })
+            .collect();
+        Claim {
+            u: entry.to_string(),
+            m: None,
+            h,
+            exp: self.exp,
+            b: None,
+        }
+    }
 }
 
 /// Why a link was refused. Each message is the exact one-line body the caller gets, so it is a stable contract.
@@ -714,27 +864,28 @@ impl Denied {
     }
 }
 
-/// The signed body of a link, exactly as the signer writes it.
-#[derive(serde::Deserialize)]
+/// The signed body of a link, exactly as the signer writes it, and as Proteus writes one for a playlist entry. The
+/// headers are ordered, so the same entry always gets the same link and a player sees it as the same segment.
+#[derive(serde::Deserialize, serde::Serialize)]
 struct Claim {
     /// Target URL.
     u: String,
     /// Method(s) the signer allows; absent means GET.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     m: Option<Methods>,
     /// Headers to send to the target, e.g. {"Referer": "https://..."}.
-    #[serde(default)]
-    h: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    h: BTreeMap<String, String>,
     /// Unix seconds after which the link is refused; absent means it never expires.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     exp: Option<i64>,
     /// base64url (no padding) SHA-256 of the exact request body; absent means any body.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     b: Option<String>,
 }
 
 /// A link allows one method or several.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(untagged)]
 enum Methods {
     One(String),
@@ -759,6 +910,7 @@ impl Claim {
             methods: parse_methods(self.m)?,
             headers: parse_headers(self.h)?,
             body_hash: self.b.as_deref().map(parse_body_hash).transpose()?,
+            exp: self.exp,
         })
     }
 }
@@ -795,7 +947,7 @@ fn parse_body_hash(b: &str) -> Result<[u8; 32], Denied> {
 /// [`UNSIGNABLE`]. A value goes out byte for byte as fetch sends one: each character up to U+00FF as that single
 /// byte (Latin-1), so a signed `\u00a0` reaches the target as 0xA0. A character above U+00FF, or a control byte, is
 /// refused.
-fn parse_headers(h: HashMap<String, String>) -> Result<HeaderMap, Denied> {
+fn parse_headers(h: BTreeMap<String, String>) -> Result<HeaderMap, Denied> {
     let mut headers = HeaderMap::with_capacity(h.len());
     for (name, value) in h {
         let name = HeaderName::from_bytes(name.as_bytes())

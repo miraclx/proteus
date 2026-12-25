@@ -414,6 +414,93 @@ fn the_published_test_vectors_hold() {
     assert!(!vectors[0].payload.contains(r#""b""#));
 }
 
+/// The capability a playlist link opens to, and the entry link Proteus would write for `entry` in its playlist.
+fn entry_of(claim: &str, entry: &str) -> Result<super::Capability, Denied> {
+    let parent = secret(SECRET).open(&mint(SECRET, claim)).unwrap();
+    let link = secret(SECRET).sign(&parent.entry(&entry.parse().unwrap()));
+    secret(SECRET).open(&link)
+}
+
+#[test]
+fn a_playlist_entry_gets_the_links_headers_and_expiry() {
+    let entry = entry_of(
+        r#"{"u":"https://cdn.example/a/master.m3u8","h":{"Referer":"https://player.example/","Cookie":"k=v"},"exp":99999999999}"#,
+        "https://cdn.example/a/seg1.ts?t=1",
+    )
+    .unwrap();
+    assert_eq!(entry.target.as_str(), "https://cdn.example/a/seg1.ts?t=1");
+    assert_eq!(entry.headers["referer"], "https://player.example/");
+    assert_eq!(entry.headers["cookie"], "k=v");
+    assert_eq!(entry.exp, Some(99999999999));
+    assert_eq!(
+        entry.methods,
+        [Method::GET, Method::HEAD].into_iter().collect()
+    );
+    assert!(entry.body_hash.is_none());
+}
+
+#[test]
+fn an_entry_on_another_origin_goes_without_credentials() {
+    let entry = entry_of(
+        r#"{"u":"https://cdn.example/a/master.m3u8","h":{"Referer":"https://player.example/","Cookie":"k=v","Authorization":"Bearer t"}}"#,
+        "https://other.example/a/seg1.ts",
+    )
+    .unwrap();
+    assert_eq!(entry.headers["referer"], "https://player.example/");
+    assert!(!entry.headers.contains_key("cookie"));
+    assert!(!entry.headers.contains_key("authorization"));
+}
+
+#[test]
+fn an_entry_keeps_header_bytes_above_ascii() {
+    let entry = entry_of(
+        r#"{"u":"https://cdn.example/a/master.m3u8","h":{"x-sign":"v "}}"#,
+        "https://cdn.example/a/seg1.ts",
+    )
+    .unwrap();
+    assert_eq!(entry.headers["x-sign"].as_bytes(), b"v\xa0");
+}
+
+#[test]
+fn an_entry_to_a_private_or_plain_http_address_is_refused() {
+    for entry in [
+        "https://192.168.1.1/seg.ts",
+        "https://[::1]/seg.ts",
+        "https://localhost/seg.ts",
+        "http://cdn.example/seg.ts",
+    ] {
+        assert!(
+            matches!(
+                entry_of(r#"{"u":"https://cdn.example/a/master.m3u8"}"#, entry),
+                Err(Denied::TargetNotAllowed)
+            ),
+            "{entry}"
+        );
+    }
+}
+
+#[test]
+fn the_same_entry_always_gets_the_same_link() {
+    let parent = secret(SECRET)
+        .open(&mint(
+            SECRET,
+            r#"{"u":"https://cdn.example/a/master.m3u8","h":{"b":"2","a":"1","c":"3","Referer":"https://p.example/"}}"#,
+        ))
+        .unwrap();
+    let entry: url::Url = "https://cdn.example/a/seg1.ts".parse().unwrap();
+    let first = secret(SECRET).sign(&parent.entry(&entry));
+    for _ in 0..8 {
+        assert_eq!(secret(SECRET).sign(&parent.entry(&entry)), first);
+    }
+}
+
+#[test]
+fn a_link_proteus_signs_is_the_one_any_signer_makes() {
+    let json = r#"{"u":"https://example.com/clip.mp4","m":"GET","h":{"Referer":"https://p.example/"},"exp":4102444800}"#;
+    let claim: super::Claim = serde_json::from_str(json).unwrap();
+    assert_eq!(secret(SECRET).sign(&claim), mint(SECRET, json));
+}
+
 /// Serve the routes on a free local port and return their base URL.
 async fn serve_on_free_port(key: &[u8]) -> String {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -492,6 +579,16 @@ async fn the_http_surface_answers_plainly() {
         (
             Method::GET,
             link(r#"{"u":"https://example.com/","exp":1}"#),
+            "",
+            403,
+            "expired\n",
+        ),
+        (
+            Method::GET,
+            format!(
+                "{}/video.m3u8",
+                link(r#"{"u":"https://example.com/","exp":1}"#)
+            ),
             "",
             403,
             "expired\n",
