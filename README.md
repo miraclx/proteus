@@ -6,7 +6,7 @@ Proteus fetches any link you sign, from wherever it runs.
 
 ## Install
 
-    cargo install --git https://github.com/miraclx/proteus
+    cargo install proteus-relay
 
 It runs on macOS and Linux.
 

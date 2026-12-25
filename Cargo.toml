@@ -1,5 +1,5 @@
 [package]
-name = "proteus"
+name = "proteus-relay"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
@@ -8,8 +8,23 @@ repository = "https://github.com/miraclx/proteus"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 keywords = ["relay", "proxy", "hmac", "tunnel", "self-hosted"]
-categories = ["command-line-utilities", "network-programming", "web-programming::http-server"]
-include = ["/src", "/vectors", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+categories = [
+    "command-line-utilities",
+    "network-programming",
+    "web-programming::http-server",
+]
+include = [
+    "/src",
+    "/vectors",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+]
+
+[[bin]]
+name = "proteus"
+path = "src/main.rs"
 
 [dependencies]
 axum = "0.8"
