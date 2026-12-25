@@ -1,8 +1,9 @@
-//! HLS playlists through Proteus. A client resolves each address in a playlist against the playlist's own URL, so a
-//! relayed playlist left as sent would send the client to the target directly, or to a path Proteus does not serve.
-//! Proteus rewrites every http and https address in a playlist into a link of its own, written relative to the
-//! playlist's link, so the client's next request comes back through Proteus wherever Proteus is mounted. Each entry's
-//! link ends in the entry's own file name, for clients that pick a format by the extension.
+//! HLS playlists through Proteus, for a link signed with `r: "hls"`. A client resolves each address in a playlist
+//! against the playlist's own URL, so a relayed playlist left as sent would send the client to the target directly,
+//! or to a path Proteus does not serve. Proteus rewrites every http and https address in such a playlist into a link
+//! of its own, written relative to the playlist's link, so the client's next request comes back through Proteus
+//! wherever Proteus is mounted. Each entry's link ends in the entry's own file name, for clients that pick a format by
+//! the extension.
 
 use std::io::Read as _;
 

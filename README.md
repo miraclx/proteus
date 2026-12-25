@@ -69,13 +69,28 @@ $ curl -s -r 0-99 -o /dev/null -w '%{http_code} %{size_download}\n' "$clip"
 206 100
 ```
 
-## Relay a whole playlist
+## Relay a whole stream
 
-Sign an HLS playlist and every variant and segment of it comes through Proteus. Proteus signs each entry
-in the playlist as a link of its own:
+Proteus hands back what the target sent, byte for byte, whatever it is. An HLS playlist comes back that way too, its
+entries written as the target wrote them:
 
 ```js
-const stream = `${url}/s/${sign(secret, { u: "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8" })}/stream.m3u8`;
+const playlist = `${url}/s/${sign(secret, { u: "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8" })}`;
+```
+
+```
+$ curl -s "$playlist" | head -3
+#EXTM3U
+#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=2149280,CODECS="mp4a.40.2,avc1.64001f",RESOLUTION=1280x720,NAME="720"
+url_0/193039199_mp4_h264_aac_hd_7.m3u8
+```
+
+To stream every variant and segment through Proteus as well, add `r: "hls"` to the link. Proteus then signs each
+entry in the playlist as a link of its own, and each of those links carries the `r` on, so the variant playlists come
+back signed too:
+
+```js
+const stream = `${url}/s/${sign(secret, { u: "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8", r: "hls" })}/stream.m3u8`;
 ```
 
 ```
@@ -89,8 +104,8 @@ $ ffprobe -v error -select_streams v -show_entries stream=height -of csv=p=0 "$s
 
 The `/stream.m3u8` on the end is a [name](#links) for clients that look for an extension.
 
-A DASH manifest passes through unchanged, so its segments load from their own host. When every request has to go
-through Proteus, relay the HLS or MP4 form.
+`hls` is the one format `r` names. A DASH manifest comes back as sent, so its segments load from their own host; when
+every request has to go through Proteus, relay the HLS or MP4 form.
 
 ## Why a link
 
@@ -129,6 +144,7 @@ A link is `<url>/s/<body>.<sig>`. `body` is the base64url of a JSON object, and 
 | `h` | headers to send to the target |
 | `exp` | unix seconds after which the link is refused; absent means it never expires |
 | `b` | base64url SHA-256 of the exact request body; any other body is refused before the target is contacted |
+| `r` | `"hls"` to get an HLS playlist back with its entries signed as links of their own; absent means the answer comes back as sent |
 
 ```js
 import { createHash, createHmac } from "node:crypto";
@@ -154,14 +170,16 @@ const search = sign(secret, { u: "https://api.example/search", m: "POST", b: sha
 await fetch(`${url}/s/${search}`, { method: "POST", body });
 ```
 
-Proteus sends the target the caller's `Range`, `If-Range` and `Accept`, its `Accept-Encoding` cut to gzip, and for
-methods other than `GET` and `HEAD` the body and its `Content-Type`. A header the link signs wins over the caller's. A
+Proteus sends the target the caller's `Range`, `If-Range`, `Accept` and `Accept-Encoding`, and for methods other than
+`GET` and `HEAD` the body and its `Content-Type`. A link with `r` cuts `Accept-Encoding` to gzip, so Proteus can read
+the playlist it rewrites. A header the link signs wins over the caller's. A
 link can't sign `Connection`, `Content-Length`, `Transfer-Encoding` or another header that describes the connection.
 The target's response headers come back as sent, except `Set-Cookie`, `Alt-Svc` and hop-by-hop headers.
 
-An HLS playlist, served as `application/vnd.apple.mpegurl` or `audio/mpegurl` or at a path ending in `.m3u8`, comes back
-with each http and https entry replaced by a link Proteus signs: a `GET` of that entry with the playlist link's headers
-and `exp`. An entry on another host goes without `Cookie`, `Authorization` and `Proxy-Authorization`.
+With `r: "hls"`, an HLS playlist, served as `application/vnd.apple.mpegurl` or `audio/mpegurl` or at a path ending in
+`.m3u8` or `.m3u`, comes back with each http and https entry replaced by a link Proteus signs: a `GET` of that entry
+with the playlist link's headers, `exp` and `r`. An entry on another host goes without `Cookie`, `Authorization` and
+`Proxy-Authorization`. Any other answer to that link, a segment included, comes back as sent.
 
 ### Answers
 
@@ -169,7 +187,7 @@ Proteus passes the target's answer through. When it refuses, the body is one lin
 
 | status | body | when |
 | ------ | ---- | ---- |
-| 400 | `malformed`, `bad payload`, `no target`, `bad method`, `bad header`, `body unreadable` | the link or body can't be read, or the link signs a header it can't |
+| 400 | `malformed`, `bad payload`, `no target`, `bad method`, `bad header`, `bad rewrite`, `body unreadable` | the link or body can't be read, the link signs a header it can't, or its `r` names a format Proteus does not rewrite |
 | 403 | `bad signature` | the link was signed with another secret |
 | 403 | `expired` | the link is past its `exp` |
 | 403 | `target not allowed` | the target is a private, loopback or link-local address, named in the link, returned by DNS, or reached by a redirect |

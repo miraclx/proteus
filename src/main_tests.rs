@@ -3,19 +3,20 @@ use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::http::{header, Method, StatusCode};
+use axum::body::{Body, Bytes};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
+use reqwest::ResponseBuilderExt as _;
 use sha2::Digest as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use zeroize::Zeroizing;
 
 use super::{
     app, caused_by, is_private, parse_methods, reachable, resolve_public, serve, signed_body,
-    upstream_client, Blocked, Chain, Config, Denied, Methods, Secret, WeakSecret, HEADER_TIMEOUT,
-    SIGNED_BODY_LIMIT,
+    upstream_client, Blocked, Chain, Config, Denied, Methods, Requested, Rewrite, Secret,
+    WeakSecret, HEADER_TIMEOUT, SIGNED_BODY_LIMIT,
 };
 
 /// The secret most tests sign with, and another one that is not it.
@@ -396,7 +397,7 @@ fn the_published_test_vectors_hold() {
     }
     let vectors: Vec<Vector> =
         serde_json::from_str(include_str!("../vectors/capability.json")).unwrap();
-    assert_eq!(vectors.len(), 2);
+    assert_eq!(vectors.len(), 3);
     for vector in &vectors {
         // A signer in any language must reproduce this exact link from the secret and payload bytes.
         assert_eq!(
@@ -412,6 +413,58 @@ fn the_published_test_vectors_hold() {
         assert_eq!(cap.body_hash, want);
     }
     assert!(!vectors[0].payload.contains(r#""b""#));
+    // The third vector asks for its playlist rewritten.
+    let rewrites: Vec<Option<Rewrite>> = vectors
+        .iter()
+        .map(|vector| {
+            secret(vector.secret.as_bytes())
+                .open(&vector.capability)
+                .unwrap()
+                .rewrite
+        })
+        .collect();
+    assert_eq!(rewrites, [None, None, Some(Rewrite::Hls)]);
+}
+
+#[test]
+fn a_link_without_r_rewrites_nothing() {
+    let link = mint(SECRET, r#"{"u":"https://example.com/a.m3u8"}"#);
+    assert_eq!(secret(SECRET).open(&link).unwrap().rewrite, None);
+    let link = mint(SECRET, r#"{"u":"https://example.com/a.m3u8","r":null}"#);
+    assert_eq!(secret(SECRET).open(&link).unwrap().rewrite, None);
+}
+
+#[test]
+fn r_hls_asks_for_a_playlist_rewritten() {
+    let link = mint(SECRET, r#"{"u":"https://example.com/a","r":"hls"}"#);
+    assert_eq!(
+        secret(SECRET).open(&link).unwrap().rewrite,
+        Some(Rewrite::Hls)
+    );
+}
+
+#[test]
+fn an_r_naming_no_format_proteus_rewrites_is_refused() {
+    for r in ["dash", "HLS", "hls ", ""] {
+        let link = mint(
+            SECRET,
+            &format!(r#"{{"u":"https://example.com/a","r":"{r}"}}"#),
+        );
+        assert_eq!(denied(SECRET, &link), Denied::BadRewrite, "r = {r:?}");
+    }
+    for r in ["true", "1", r#"["hls"]"#] {
+        let link = mint(
+            SECRET,
+            &format!(r#"{{"u":"https://example.com/a","r":{r}}}"#),
+        );
+        assert_eq!(denied(SECRET, &link), Denied::BadPayload, "r = {r}");
+    }
+}
+
+#[test]
+fn a_field_proteus_does_not_know_is_ignored() {
+    let link = mint(SECRET, r#"{"u":"https://example.com/a","later":"x"}"#);
+    assert!(secret(SECRET).open(&link).is_ok());
 }
 
 /// The capability a playlist link opens to, and the entry link Proteus would write for `entry` in its playlist.
@@ -437,6 +490,22 @@ fn a_playlist_entry_gets_the_links_headers_and_expiry() {
         [Method::GET, Method::HEAD].into_iter().collect()
     );
     assert!(entry.body_hash.is_none());
+}
+
+#[test]
+fn an_entry_carries_the_links_rewrite() {
+    let entry = entry_of(
+        r#"{"u":"https://cdn.example/a/master.m3u8","r":"hls"}"#,
+        "https://cdn.example/a/720/index.m3u8",
+    )
+    .unwrap();
+    assert_eq!(entry.rewrite, Some(Rewrite::Hls));
+    let entry = entry_of(
+        r#"{"u":"https://cdn.example/a/master.m3u8"}"#,
+        "https://cdn.example/a/720/index.m3u8",
+    )
+    .unwrap();
+    assert_eq!(entry.rewrite, None);
 }
 
 #[test]
@@ -469,13 +538,15 @@ fn an_entry_to_a_private_or_plain_http_address_is_refused() {
         "https://localhost/seg.ts",
         "http://cdn.example/seg.ts",
     ] {
-        assert!(
-            matches!(
-                entry_of(r#"{"u":"https://cdn.example/a/master.m3u8"}"#, entry),
-                Err(Denied::TargetNotAllowed)
-            ),
-            "{entry}"
-        );
+        for claim in [
+            r#"{"u":"https://cdn.example/a/master.m3u8"}"#,
+            r#"{"u":"https://cdn.example/a/master.m3u8","r":"hls"}"#,
+        ] {
+            assert!(
+                matches!(entry_of(claim, entry), Err(Denied::TargetNotAllowed)),
+                "{entry} from {claim}"
+            );
+        }
     }
 }
 
@@ -499,6 +570,173 @@ fn a_link_proteus_signs_is_the_one_any_signer_makes() {
     let json = r#"{"u":"https://example.com/clip.mp4","m":"GET","h":{"Referer":"https://p.example/"},"exp":4102444800}"#;
     let claim: super::Claim = serde_json::from_str(json).unwrap();
     assert_eq!(secret(SECRET).sign(&claim), mint(SECRET, json));
+}
+
+/// A master playlist with one variant, as a target sends it.
+const MASTER: &str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n720/index.m3u8\n";
+
+/// The target's answer as the client hands it over: a 200 from `url` with this content type and body, and its length.
+fn sent(url: &str, content_type: &str, body: &str) -> reqwest::Response {
+    let response = axum::http::Response::builder()
+        .url(url.parse().unwrap())
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, body.len())
+        .body(body.to_string())
+        .unwrap();
+    reqwest::Response::from(response)
+}
+
+/// What Proteus answers to `method` on the link `claim` signs, when the target answered `upstream`.
+async fn replied(
+    claim: &str,
+    method: Method,
+    upstream: reqwest::Response,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let cap = secret(SECRET).open(&mint(SECRET, claim)).unwrap();
+    let response = cap
+        .reply(&secret(SECRET), Requested::Bare, &method, upstream, "test")
+        .await;
+    let (parts, body) = response.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    (parts.status, parts.headers, body)
+}
+
+#[tokio::test]
+async fn without_r_a_playlist_comes_back_byte_for_byte() {
+    for (url, content_type) in [
+        (
+            "https://cdn.example/a/master.m3u8",
+            "application/vnd.apple.mpegurl",
+        ),
+        ("https://cdn.example/a/master.m3u8", "text/plain"),
+        ("https://cdn.example/a/master", "application/x-mpegURL"),
+        ("https://cdn.example/a/list.m3u", "audio/mpegurl"),
+    ] {
+        let claim = format!(r#"{{"u":"{url}"}}"#);
+        let (status, headers, body) =
+            replied(&claim, Method::GET, sent(url, content_type, MASTER)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&body[..], MASTER.as_bytes(), "{url} as {content_type}");
+        assert_eq!(headers[header::CONTENT_LENGTH], MASTER.len().to_string());
+        assert_eq!(headers[header::CONTENT_TYPE], content_type);
+    }
+}
+
+#[tokio::test]
+async fn without_r_a_head_keeps_the_targets_length() {
+    let url = "https://cdn.example/a/master.m3u8";
+    let (_, headers, _) = replied(
+        &format!(r#"{{"u":"{url}"}}"#),
+        Method::HEAD,
+        sent(url, "application/vnd.apple.mpegurl", MASTER),
+    )
+    .await;
+    assert_eq!(headers[header::CONTENT_LENGTH], MASTER.len().to_string());
+}
+
+#[tokio::test]
+async fn with_r_hls_a_head_drops_the_targets_length() {
+    let url = "https://cdn.example/a/master.m3u8";
+    let (_, headers, _) = replied(
+        &format!(r#"{{"u":"{url}","r":"hls"}}"#),
+        Method::HEAD,
+        sent(url, "application/vnd.apple.mpegurl", MASTER),
+    )
+    .await;
+    assert!(!headers.contains_key(header::CONTENT_LENGTH));
+}
+
+/// The link Proteus wrote for the one address in a rewritten playlist, opened.
+fn the_entry(body: &[u8]) -> super::Capability {
+    let text = core::str::from_utf8(body).unwrap();
+    let line = text
+        .lines()
+        .find(|line| !line.starts_with('#'))
+        .expect("an address line");
+    let (link, _name) = line.split_once('/').expect("a named entry link");
+    secret(SECRET).open(link).unwrap()
+}
+
+#[tokio::test]
+async fn with_r_hls_a_playlist_and_its_variants_come_back_rewritten() {
+    let master = "https://cdn.example/a/master.m3u8";
+    let (status, _, body) = replied(
+        &format!(r#"{{"u":"{master}","r":"hls"}}"#),
+        Method::GET,
+        sent(master, "application/vnd.apple.mpegurl", MASTER),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.ends_with(b"/index.m3u8\n"), "{body:?}");
+    let variant = the_entry(&body);
+    assert_eq!(
+        variant.target.as_str(),
+        "https://cdn.example/a/720/index.m3u8"
+    );
+    assert_eq!(variant.rewrite, Some(Rewrite::Hls));
+
+    // The variant playlist, opened from the link the master's entry became, is rewritten in turn.
+    let media = "#EXTM3U\n#EXTINF:4,\nseg1.ts\n";
+    let response = variant
+        .reply(
+            &secret(SECRET),
+            Requested::Named,
+            &Method::GET,
+            sent(
+                variant.target.as_str(),
+                "application/vnd.apple.mpegurl",
+                media,
+            ),
+            "test",
+        )
+        .await;
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = core::str::from_utf8(&body).unwrap();
+    let line = text.lines().nth(2).unwrap();
+    let link = line
+        .strip_prefix("../")
+        .and_then(|line| line.strip_suffix("/seg1.ts"))
+        .expect("a named entry link, one level up");
+    let segment = secret(SECRET).open(link).unwrap();
+    assert_eq!(segment.target.as_str(), "https://cdn.example/a/720/seg1.ts");
+}
+
+#[tokio::test]
+async fn with_r_hls_a_file_still_comes_back_as_sent() {
+    let url = "https://cdn.example/a/seg1.ts";
+    let (_, headers, body) = replied(
+        &format!(r#"{{"u":"{url}","r":"hls"}}"#),
+        Method::GET,
+        sent(url, "video/mp2t", MASTER),
+    )
+    .await;
+    assert_eq!(&body[..], MASTER.as_bytes());
+    assert_eq!(headers[header::CONTENT_LENGTH], MASTER.len().to_string());
+}
+
+#[test]
+fn accept_encoding_goes_whole_without_r_and_cut_to_gzip_with_it() {
+    let mut incoming = HeaderMap::new();
+    incoming.insert(
+        header::ACCEPT_ENCODING,
+        HeaderValue::from_static("br, gzip, zstd"),
+    );
+    let sent_for = |claim: &str| {
+        secret(SECRET)
+            .open(&mint(SECRET, claim))
+            .unwrap()
+            .target_headers(&Method::GET, &incoming)
+    };
+    assert_eq!(
+        sent_for(r#"{"u":"https://cdn.example/a.m3u8"}"#)[header::ACCEPT_ENCODING],
+        "br, gzip, zstd"
+    );
+    assert_eq!(
+        sent_for(r#"{"u":"https://cdn.example/a.m3u8","r":"hls"}"#)[header::ACCEPT_ENCODING],
+        "gzip"
+    );
 }
 
 /// Serve the routes on a free local port and return their base URL.
@@ -592,6 +830,13 @@ async fn the_http_surface_answers_plainly() {
             "",
             403,
             "expired\n",
+        ),
+        (
+            Method::GET,
+            link(r#"{"u":"https://example.com/","r":"dash"}"#),
+            "",
+            400,
+            "bad rewrite\n",
         ),
         (
             Method::GET,

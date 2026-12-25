@@ -1,10 +1,11 @@
 //! Proteus makes web requests from a machine you own, for links you sign.
 //!
 //! A link names its target, methods, headers and expiry, signed with HMAC-SHA256 under a secret this machine shares
-//! with the signer. Proteus checks the signature, fetches the target from this machine, and streams the response back,
-//! Range requests included; an HLS playlist comes back with each entry signed as a link of its own. It fetches public
-//! https addresses only: a private, loopback or link-local address is refused whether the link names it, a DNS answer
-//! points at it, a redirect leads to it, or a playlist lists it.
+//! with the signer. Proteus checks the signature, fetches the target from this machine, and streams the response back
+//! as the target sent it, Range requests included. A link that asks for it with `r: "hls"` gets an HLS playlist back
+//! with each entry signed as a link of its own. Proteus fetches public https addresses only: a private, loopback or
+//! link-local address is refused whether the link names it, a DNS answer points at it, a redirect leads to it, or a
+//! playlist lists it.
 
 use core::error::Error as StdError;
 use core::fmt;
@@ -63,8 +64,9 @@ Docs: https://github.com/miraclx/proteus
 /// The local port when PORT is unset.
 const DEFAULT_PORT: u16 = 8787;
 
-/// Request headers taken from the caller and sent to the target, unless the link signs its own value for one.
-/// Accept-Encoding goes cut to the codings Proteus can read back ([`playlist::readable_encodings`]).
+/// Request headers taken from the caller and sent to the target, unless the link signs its own value for one. For a
+/// link that asks for a rewrite, Accept-Encoding goes cut to the codings Proteus can read back
+/// ([`playlist::readable_encodings`]).
 static PASS_TO_TARGET: [HeaderName; 4] = [
     header::RANGE,
     header::IF_RANGE,
@@ -560,8 +562,7 @@ fn method_not_allowed(methods: &HashSet<Method>) -> Response {
     response
 }
 
-/// Fetch the link's target and stream the response back, forwarding Range and, for body methods, the body. An HLS
-/// playlist comes back rewritten so its entries are fetched through Proteus too ([`playlist`]).
+/// Fetch the link's target and stream the response back, forwarding Range and, for body methods, the body.
 async fn forward(
     cfg: &Config,
     cap: &Capability,
@@ -571,68 +572,25 @@ async fn forward(
     body: reqwest::Body,
     label: &str,
 ) -> Response {
-    let carries_body = method != Method::GET && method != Method::HEAD;
-    // The signed headers win over the caller's (for example fetch's text/plain content-type on a string body):
-    // forwarding both would let the target see a value the signature did not cover.
-    let mut headers = cap.headers.clone();
-    let passed = PASS_TO_TARGET
-        .iter()
-        .chain(PASS_WITH_BODY.iter().filter(|_| carries_body));
-    for name in passed {
-        if headers.contains_key(name) {
-            continue;
-        }
-        if name == header::ACCEPT_ENCODING {
-            if let Some(value) = playlist::readable_encodings(incoming.get_all(name)) {
-                headers.insert(name.clone(), value);
-            }
-            continue;
-        }
-        for value in incoming.get_all(name) {
-            headers.append(name.clone(), value.clone());
-        }
-    }
     let mut req = cfg
         .client
         .request(method.clone(), cap.target.clone())
-        .headers(headers);
-    if carries_body {
+        .headers(cap.target_headers(method, &incoming));
+    if carries_body(method) {
         req = req.body(body);
     }
+    match req.send().await {
+        Ok(upstream) => {
+            cap.reply(&cfg.secret, requested, method, upstream, label)
+                .await
+        }
+        Err(error) => upstream_failed(error, method, label),
+    }
+}
 
-    let upstream = match req.send().await {
-        Ok(upstream) => upstream,
-        Err(error) => return upstream_failed(error, method, label),
-    };
-    let status = upstream.status();
-    let mut out = HeaderMap::with_capacity(upstream.headers().len());
-    for (name, value) in upstream.headers() {
-        if !HELD_FROM_CLIENT.contains(name) {
-            out.append(name.clone(), value.clone());
-        }
-    }
-    // A 206 proves the target serves ranges; say so for clients that look for the header before they seek.
-    if status == StatusCode::PARTIAL_CONTENT {
-        out.entry(header::ACCEPT_RANGES)
-            .or_insert(HeaderValue::from_static("bytes"));
-    }
-    let paths = [cap.target.path(), upstream.url().path()];
-    // Clients ask for a playlist with `Range: bytes=0-`, and a 206 that holds the whole body is the whole playlist.
-    let whole = status == StatusCode::OK
-        || (status == StatusCode::PARTIAL_CONTENT
-            && playlist::covers_whole(out.get(header::CONTENT_RANGE)));
-    let playlist = whole && playlist::may_be(paths, out.get(header::CONTENT_TYPE));
-    if method == Method::HEAD {
-        // A rewritten playlist is longer than the one the target measured.
-        if playlist {
-            out.remove(header::CONTENT_LENGTH);
-        }
-        return (status, out).into_response();
-    }
-    if playlist {
-        return relay_playlist(&cfg.secret, cap, requested, upstream, out, method, label).await;
-    }
-    (status, out, Body::from_stream(upstream.bytes_stream())).into_response()
+/// Whether a request by this method sends its body on to the target.
+fn carries_body(method: &Method) -> bool {
+    method != Method::GET && method != Method::HEAD
 }
 
 /// Read a body that may be a playlist and answer with it rewritten, or with the bytes as they came when it is not
@@ -783,13 +741,39 @@ async fn resolve_public(
 }
 
 /// A verified link: fetch this target, with these headers, by one of these methods, with this exact body when
-/// `body_hash` is set, until `exp`.
+/// `body_hash` is set, until `exp`, and pass the answer back as sent unless `rewrite` names a format to rewrite.
 struct Capability {
     target: url::Url,
     methods: HashSet<Method>,
     headers: HeaderMap,
     body_hash: Option<[u8; 32]>,
     exp: Option<i64>,
+    rewrite: Option<Rewrite>,
+}
+
+/// A format whose links Proteus rewrites in the target's answer, so the client's next requests come back through
+/// Proteus too. A link names one with `r`; without it, the answer comes back byte for byte as the target sent it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rewrite {
+    /// `"hls"`: an HLS playlist comes back with each entry signed as a link of its own ([`playlist`]).
+    Hls,
+}
+
+impl Rewrite {
+    /// The format an `r` value names. Any other value is refused, so a link never quietly gets less than it asked for.
+    fn parse(r: &str) -> Result<Self, Denied> {
+        match r {
+            "hls" => Ok(Self::Hls),
+            _ => Err(Denied::BadRewrite),
+        }
+    }
+
+    /// The `r` value that names this format.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Hls => "hls",
+        }
+    }
 }
 
 /// Headers that carry the signer's credentials for the link's own target. An entry on another origin goes without
@@ -801,8 +785,83 @@ static CREDENTIALS: [HeaderName; 3] = [
 ];
 
 impl Capability {
-    /// The claim for an entry of this link's playlist: a `GET` of `entry` with this link's headers and expiry, less
-    /// [`CREDENTIALS`] when the entry is on another origin. Opening it checks the entry like any target.
+    /// The headers to send the target: the signed ones, then the caller's [`PASS_TO_TARGET`] (and [`PASS_WITH_BODY`]
+    /// for a method that carries a body) where the link signs none. The signed headers win over the caller's (for
+    /// example fetch's text/plain content-type on a string body): forwarding both would let the target see a value
+    /// the signature did not cover.
+    fn target_headers(&self, method: &Method, incoming: &HeaderMap) -> HeaderMap {
+        let mut headers = self.headers.clone();
+        let passed = PASS_TO_TARGET
+            .iter()
+            .chain(PASS_WITH_BODY.iter().filter(|_| carries_body(method)));
+        for name in passed {
+            if headers.contains_key(name) {
+                continue;
+            }
+            // A body Proteus rewrites has to arrive in a coding it can read.
+            if name == header::ACCEPT_ENCODING && self.rewrite.is_some() {
+                if let Some(value) = playlist::readable_encodings(incoming.get_all(name)) {
+                    headers.insert(name.clone(), value);
+                }
+                continue;
+            }
+            for value in incoming.get_all(name) {
+                headers.append(name.clone(), value.clone());
+            }
+        }
+        headers
+    }
+
+    /// The answer for the target's response: its status, its headers less [`HELD_FROM_CLIENT`], and its body as
+    /// sent. Only a link with `rewrite` gets a playlist back rewritten, so its entries are fetched through Proteus too.
+    async fn reply(
+        &self,
+        secret: &Secret,
+        requested: Requested,
+        method: &Method,
+        upstream: reqwest::Response,
+        label: &str,
+    ) -> Response {
+        let status = upstream.status();
+        let mut out = HeaderMap::with_capacity(upstream.headers().len());
+        for (name, value) in upstream.headers() {
+            if !HELD_FROM_CLIENT.contains(name) {
+                out.append(name.clone(), value.clone());
+            }
+        }
+        // A 206 proves the target serves ranges; say so for clients that look for the header before they seek.
+        if status == StatusCode::PARTIAL_CONTENT {
+            out.entry(header::ACCEPT_RANGES)
+                .or_insert(HeaderValue::from_static("bytes"));
+        }
+        let playlist = match self.rewrite {
+            None => false,
+            Some(Rewrite::Hls) => {
+                // Clients ask for a playlist with `Range: bytes=0-`, and a 206 that holds the whole body is the
+                // whole playlist.
+                let whole = status == StatusCode::OK
+                    || (status == StatusCode::PARTIAL_CONTENT
+                        && playlist::covers_whole(out.get(header::CONTENT_RANGE)));
+                let paths = [self.target.path(), upstream.url().path()];
+                whole && playlist::may_be(paths, out.get(header::CONTENT_TYPE))
+            }
+        };
+        if method == Method::HEAD {
+            // A rewritten playlist is longer than the one the target measured.
+            if playlist {
+                out.remove(header::CONTENT_LENGTH);
+            }
+            return (status, out).into_response();
+        }
+        if playlist {
+            return relay_playlist(secret, self, requested, upstream, out, method, label).await;
+        }
+        (status, out, Body::from_stream(upstream.bytes_stream())).into_response()
+    }
+
+    /// The claim for an entry of this link's playlist: a `GET` of `entry` with this link's headers, expiry and
+    /// rewrite, less [`CREDENTIALS`] when the entry is on another origin. The rewrite carries over so a master
+    /// playlist's variant playlists come back rewritten too. Opening it checks the entry like any target.
     fn entry(&self, entry: &url::Url) -> Claim {
         let same_origin = entry.origin() == self.target.origin();
         let h = self
@@ -821,6 +880,7 @@ impl Capability {
             h,
             exp: self.exp,
             b: None,
+            r: self.rewrite.map(|rewrite| rewrite.as_str().to_string()),
         }
     }
 }
@@ -842,6 +902,8 @@ enum Denied {
     BadMethod,
     #[error("bad header")]
     BadHeader,
+    #[error("bad rewrite")]
+    BadRewrite,
     #[error("target not allowed")]
     TargetNotAllowed,
     #[error("body mismatch")]
@@ -861,7 +923,8 @@ impl Denied {
             | Denied::BadPayload
             | Denied::NoTarget
             | Denied::BadMethod
-            | Denied::BadHeader => StatusCode::BAD_REQUEST,
+            | Denied::BadHeader
+            | Denied::BadRewrite => StatusCode::BAD_REQUEST,
         }
     }
 }
@@ -884,6 +947,9 @@ struct Claim {
     /// base64url (no padding) SHA-256 of the exact request body; absent means any body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     b: Option<String>,
+    /// The format whose links to rewrite in the answer, `"hls"`; absent means the answer comes back as sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    r: Option<String>,
 }
 
 /// A link allows one method or several.
@@ -895,7 +961,7 @@ enum Methods {
 }
 
 impl Claim {
-    /// Check the expiry, then parse and vet the target, methods and headers.
+    /// Check the expiry, then parse and vet the target, methods, headers, body hash and rewrite.
     fn into_capability(self) -> Result<Capability, Denied> {
         if self.exp.is_some_and(|exp| now_secs() > exp) {
             return Err(Denied::Expired);
@@ -913,6 +979,7 @@ impl Claim {
             headers: parse_headers(self.h)?,
             body_hash: self.b.as_deref().map(parse_body_hash).transpose()?,
             exp: self.exp,
+            rewrite: self.r.as_deref().map(Rewrite::parse).transpose()?,
         })
     }
 }

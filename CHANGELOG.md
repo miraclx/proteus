@@ -2,6 +2,18 @@
 
 All notable changes to Proteus, newest first.
 
+## v0.2.0
+
+Proteus hands back what the target sent, byte for byte, and rewrites a playlist only when the link asks.
+
+### Changed
+- **Answers come back as sent.** A playlist, by its content type or a `.m3u8` or `.m3u` path, comes back byte for byte like any other answer, `Content-Length` included, and the caller's `Accept-Encoding` reaches the target whole. A link signed for v0.1.0 that relied on its playlist coming back rewritten now needs `r: "hls"`.
+
+### New
+- **`r: "hls"` relays an HLS stream whole.** A link signed with it gets its playlist back with each entry signed as a link of its own, and each entry's link carries the `r` on, so a master playlist's variants come back rewritten too.
+- **`bad rewrite`.** A link whose `r` names anything but `hls` is refused with 400 `bad rewrite`.
+- **A third test vector** in `vectors/capability.json`, a link with `r`.
+
 ## v0.1.0
 
 The first release: web requests from your own machine, for links you sign.

@@ -9,5 +9,10 @@
     "body": "{\"query\":\"example\"}",
     "payload": "{\"u\":\"https://example.com/search\",\"m\":\"POST\",\"b\":\"OOdiz61jGTMitUdLwsbt-4vrK6E5H3lpUfmiVbnRZZ0\",\"exp\":4102444800}",
     "capability": "eyJ1IjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9zZWFyY2giLCJtIjoiUE9TVCIsImIiOiJPT2RpejYxakdUTWl0VWRMd3NidC00dnJLNkU1SDNscFVmbWlWYm5SWlowIiwiZXhwIjo0MTAyNDQ0ODAwfQ.fy_5mhijV3K7aVB2pw1Lf_k1FonMN-8dJFFOWK8NpiQ"
+  },
+  {
+    "secret": "example-secret-for-the-proteus-test-vectors",
+    "payload": "{\"u\":\"https://example.com/live/master.m3u8\",\"r\":\"hls\",\"exp\":4102444800}",
+    "capability": "eyJ1IjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9saXZlL21hc3Rlci5tM3U4IiwiciI6ImhscyIsImV4cCI6NDEwMjQ0NDgwMH0.afAy2SCCuzXpmyCkTlu9akOF8odEFF_JDoY5djEQKO0"
   }
 ]
