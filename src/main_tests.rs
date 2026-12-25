@@ -212,10 +212,10 @@ fn a_header_that_frames_the_connection_is_refused() {
 fn signed_headers_are_kept() {
     let link = mint(
         SECRET,
-        r#"{"u":"https://example.com/a","h":{"Referer":"https://player.example/"}}"#,
+        r#"{"u":"https://example.com/a","h":{"Referer":"https://app.example/"}}"#,
     );
     let cap = secret(SECRET).open(&link).unwrap();
-    assert_eq!(cap.headers["referer"], "https://player.example/");
+    assert_eq!(cap.headers["referer"], "https://app.example/");
 }
 
 #[test]
@@ -424,12 +424,12 @@ fn entry_of(claim: &str, entry: &str) -> Result<super::Capability, Denied> {
 #[test]
 fn a_playlist_entry_gets_the_links_headers_and_expiry() {
     let entry = entry_of(
-        r#"{"u":"https://cdn.example/a/master.m3u8","h":{"Referer":"https://player.example/","Cookie":"k=v"},"exp":99999999999}"#,
+        r#"{"u":"https://cdn.example/a/master.m3u8","h":{"Referer":"https://app.example/","Cookie":"k=v"},"exp":99999999999}"#,
         "https://cdn.example/a/seg1.ts?t=1",
     )
     .unwrap();
     assert_eq!(entry.target.as_str(), "https://cdn.example/a/seg1.ts?t=1");
-    assert_eq!(entry.headers["referer"], "https://player.example/");
+    assert_eq!(entry.headers["referer"], "https://app.example/");
     assert_eq!(entry.headers["cookie"], "k=v");
     assert_eq!(entry.exp, Some(99999999999));
     assert_eq!(
@@ -442,11 +442,11 @@ fn a_playlist_entry_gets_the_links_headers_and_expiry() {
 #[test]
 fn an_entry_on_another_origin_goes_without_credentials() {
     let entry = entry_of(
-        r#"{"u":"https://cdn.example/a/master.m3u8","h":{"Referer":"https://player.example/","Cookie":"k=v","Authorization":"Bearer t"}}"#,
+        r#"{"u":"https://cdn.example/a/master.m3u8","h":{"Referer":"https://app.example/","Cookie":"k=v","Authorization":"Bearer t"}}"#,
         "https://other.example/a/seg1.ts",
     )
     .unwrap();
-    assert_eq!(entry.headers["referer"], "https://player.example/");
+    assert_eq!(entry.headers["referer"], "https://app.example/");
     assert!(!entry.headers.contains_key("cookie"));
     assert!(!entry.headers.contains_key("authorization"));
 }
