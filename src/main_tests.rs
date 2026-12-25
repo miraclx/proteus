@@ -1,3 +1,4 @@
+use core::time::Duration;
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -8,11 +9,12 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use sha2::Digest as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use zeroize::Zeroizing;
 
 use super::{
-    app, caused_by, is_private, parse_methods, reachable, resolve_public, signed_body,
-    upstream_client, Blocked, Chain, Config, Denied, Methods, Secret, WeakSecret,
+    app, caused_by, is_private, parse_methods, reachable, resolve_public, serve, signed_body,
+    upstream_client, Blocked, Chain, Config, Denied, Methods, Secret, WeakSecret, HEADER_TIMEOUT,
     SIGNED_BODY_LIMIT,
 };
 
@@ -190,6 +192,23 @@ fn a_header_http_cannot_carry_is_refused() {
 }
 
 #[test]
+fn a_header_that_frames_the_connection_is_refused() {
+    for name in [
+        "Connection",
+        "Transfer-Encoding",
+        "Content-Length",
+        "Upgrade",
+        "TE",
+    ] {
+        let link = mint(
+            SECRET,
+            &format!(r#"{{"u":"https://example.com/a","h":{{"{name}":"x"}}}}"#),
+        );
+        assert_eq!(denied(SECRET, &link), Denied::BadHeader, "{name}");
+    }
+}
+
+#[test]
 fn signed_headers_are_kept() {
     let link = mint(
         SECRET,
@@ -339,8 +358,7 @@ async fn a_body_matching_b_passes_through() {
         ),
     );
     let want = secret(SECRET).open(&link).unwrap().body_hash.unwrap();
-    let body = signed_body(Body::from("hello"), &want).await.unwrap();
-    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let bytes = signed_body(Body::from("hello"), &want).await.unwrap();
     assert_eq!(&bytes[..], b"hello");
 }
 
@@ -397,7 +415,7 @@ fn the_published_test_vectors_hold() {
 }
 
 /// Serve the routes on a free local port and return their base URL.
-async fn serve(key: &[u8]) -> String {
+async fn serve_on_free_port(key: &[u8]) -> String {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -406,8 +424,29 @@ async fn serve(key: &[u8]) -> String {
         secret: secret(key),
         client: upstream_client().unwrap(),
     });
-    tokio::spawn(async move { axum::serve(listener, app(cfg)).await.unwrap() });
+    tokio::spawn(serve(listener, app(cfg), HEADER_TIMEOUT));
     format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_connection_that_sends_no_headers_is_closed() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cfg = Arc::new(Config {
+        secret: secret(SECRET),
+        client: upstream_client().unwrap(),
+    });
+    tokio::spawn(serve(listener, app(cfg), Duration::from_millis(200)));
+
+    let mut idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+    idle.write_all(b"GET /healthz HTTP/1.1\r\n").await.unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), idle.read_to_end(&mut rest))
+        .await
+        .expect("the idle connection stayed open")
+        .unwrap();
 }
 
 /// The status, `Allow` header and body a request gets.
@@ -428,7 +467,7 @@ async fn call(method: Method, url: String, body: &'static str) -> (u16, Option<S
 
 #[tokio::test]
 async fn the_http_surface_answers_plainly() {
-    let base = serve(SECRET).await;
+    let base = serve_on_free_port(SECRET).await;
     let link = |json: &str| format!("{base}/s/{}", mint(SECRET, json));
 
     let cases = [

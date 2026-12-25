@@ -5,20 +5,20 @@
 //! Range requests included. It fetches public https addresses only: a private, loopback or link-local address is
 //! refused whether the link names it, a DNS answer points at it, or a redirect leads to it.
 
+use core::error::Error as StdError;
+use core::fmt;
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+use core::time::Duration;
 use std::collections::{HashMap, HashSet};
-use std::error::Error as StdError;
-use std::fmt;
 use std::fs::{DirBuilder, OpenOptions, Permissions};
-use std::future::IntoFuture;
 use std::io::{ErrorKind, IsTerminal, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -81,6 +81,23 @@ static HELD_FROM_CLIENT: [HeaderName; 10] = [
     header::SET_COOKIE,
     header::ALT_SVC,
 ];
+
+/// Headers a link may not sign: they describe the connection to the target and how its body is framed, which
+/// Proteus sets itself. HTTP/2 refuses most of them outright.
+static UNSIGNABLE: [HeaderName; 8] = [
+    header::CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
+    header::CONTENT_LENGTH,
+    header::TE,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+];
+
+/// How long a client may take to send a request's headers before its connection is closed, so connections that
+/// send nothing cannot pile up until the node runs out of file descriptors.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a connection to the target may take to open, and how long the target may go quiet mid-answer.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -166,7 +183,7 @@ async fn run() -> eyre::Result<()> {
     };
 
     tokio::select! {
-        served = axum::serve(listener, app(cfg)).into_future() => served?,
+        () = serve(listener, app(cfg), HEADER_TIMEOUT) => {}
         closed = tunnel_closed(tunnel.as_mut()) => closed?,
         () = shutdown() => tracing::info!("shutting down"),
     }
@@ -179,6 +196,33 @@ fn app(cfg: Arc<Config>) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/s/{link}", any(relay))
         .with_state(cfg)
+}
+
+/// Accept connections until the task is dropped, giving each `header_timeout` to send every request's headers.
+async fn serve(listener: tokio::net::TcpListener, app: Router, header_timeout: Duration) {
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(header_timeout);
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            // Out of file descriptors, most often: wait for open connections to finish rather than spin.
+            Err(error) => {
+                tracing::warn!(%error, "could not accept a connection");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let connection = http.serve_connection(
+            hyper_util::rt::TokioIo::new(stream),
+            hyper_util::service::TowerToHyperService::new(app.clone()),
+        );
+        tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                tracing::debug!(%error, "connection ended");
+            }
+        });
+    }
 }
 
 /// PORT if set, else the default. A value that is not a port is an error, never a silent fallback.
@@ -224,7 +268,7 @@ async fn open_tunnel(port: u16) -> eyre::Result<(opentunnel::Tunnel, String)> {
 async fn tunnel_closed(tunnel: Option<&mut opentunnel::Tunnel>) -> eyre::Result<()> {
     match tunnel {
         Some(tunnel) => tunnel.wait().await.wrap_err("the tunnel closed"),
-        None => std::future::pending().await,
+        None => core::future::pending().await,
     }
 }
 
@@ -417,15 +461,16 @@ async fn relay(
         tracing::warn!(%method, target = %label, reason = "method not allowed", "refused");
         return method_not_allowed(&cap.methods);
     }
+    // A checked body is already in memory, so it goes on as bytes the client can send again after a 307 or 308.
     let body = match cap.body_hash {
         Some(want) => match signed_body(body, &want).await {
-            Ok(body) => body,
+            Ok(bytes) => reqwest::Body::from(bytes),
             Err((status, reason)) => {
                 tracing::warn!(%method, target = %label, reason, "refused");
                 return answer(status, reason);
             }
         },
-        None => body,
+        None => reqwest::Body::wrap_stream(body.into_data_stream()),
     };
     let started = Instant::now();
     let response = forward(&cfg.client, cap, &method, headers, body, &label).await;
@@ -433,14 +478,14 @@ async fn relay(
         %method,
         target = %label,
         status = response.status().as_u16(),
-        ms = started.elapsed().as_millis() as u64,
+        ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         "relayed"
     );
     response
 }
 
 /// Read the whole request body and check it against the signed SHA-256, before anything reaches the target.
-async fn signed_body(body: Body, want: &[u8; 32]) -> Result<Body, (StatusCode, &'static str)> {
+async fn signed_body(body: Body, want: &[u8; 32]) -> Result<Bytes, (StatusCode, &'static str)> {
     let bytes = match axum::body::to_bytes(body, SIGNED_BODY_LIMIT).await {
         Ok(bytes) => bytes,
         Err(error) if caused_by::<http_body_util::LengthLimitError>(&error) => {
@@ -451,7 +496,7 @@ async fn signed_body(body: Body, want: &[u8; 32]) -> Result<Body, (StatusCode, &
     if sha2::Sha256::digest(&bytes).as_slice() != want.as_slice() {
         return Err((Denied::BodyMismatch.status(), "body mismatch"));
     }
-    Ok(Body::from(bytes))
+    Ok(bytes)
 }
 
 /// A one-line plain-text answer the caller can match on.
@@ -476,7 +521,7 @@ async fn forward(
     cap: Capability,
     method: &Method,
     incoming: HeaderMap,
-    body: Body,
+    body: reqwest::Body,
     label: &str,
 ) -> Response {
     let carries_body = method != Method::GET && method != Method::HEAD;
@@ -496,7 +541,7 @@ async fn forward(
     }
     let mut req = client.request(method.clone(), cap.target).headers(headers);
     if carries_body {
-        req = req.body(reqwest::Body::wrap_stream(body.into_data_stream()));
+        req = req.body(body);
     }
 
     let upstream = match req.send().await {
@@ -510,7 +555,7 @@ async fn forward(
             } else {
                 (StatusCode::BAD_GATEWAY, "target unreachable".to_string())
             };
-            tracing::warn!(%method, target = %label, error = %Chain(&error), "{reason}");
+            tracing::warn!(%method, target = %label, %reason, error = %Chain(&error), "failed");
             return answer(status, reason);
         }
     };
@@ -746,13 +791,17 @@ fn parse_body_hash(b: &str) -> Result<[u8; 32], Denied> {
     bytes.try_into().map_err(|_| Denied::BadPayload)
 }
 
-/// The signed headers as a header map, refusing any name or value HTTP cannot carry. A value goes out byte for byte
-/// as fetch sends one: each character up to U+00FF as that single byte (Latin-1), so a signed `\u00a0` reaches the
-/// target as 0xA0, the way MovieBox's site sends it. A character above U+00FF, or a control byte, is refused.
+/// The signed headers as a header map, refusing any name or value HTTP cannot carry and any header in
+/// [`UNSIGNABLE`]. A value goes out byte for byte as fetch sends one: each character up to U+00FF as that single
+/// byte (Latin-1), so a signed `\u00a0` reaches the target as 0xA0. A character above U+00FF, or a control byte, is
+/// refused.
 fn parse_headers(h: HashMap<String, String>) -> Result<HeaderMap, Denied> {
     let mut headers = HeaderMap::with_capacity(h.len());
     for (name, value) in h {
-        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| Denied::BadHeader)?;
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .ok()
+            .filter(|name| !UNSIGNABLE.contains(name))
+            .ok_or(Denied::BadHeader)?;
         let bytes = value
             .chars()
             .map(|ch| u8::try_from(u32::from(ch)).map_err(|_| Denied::BadHeader))
