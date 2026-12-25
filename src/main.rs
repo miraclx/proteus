@@ -64,6 +64,7 @@ Docs: https://github.com/miraclx/proteus
 const DEFAULT_PORT: u16 = 8787;
 
 /// Request headers taken from the caller and sent to the target, unless the link signs its own value for one.
+/// Accept-Encoding goes cut to the codings Proteus can read back ([`playlist::readable_encodings`]).
 static PASS_TO_TARGET: [HeaderName; 4] = [
     header::RANGE,
     header::IF_RANGE,
