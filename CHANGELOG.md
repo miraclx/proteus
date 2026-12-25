@@ -16,4 +16,4 @@ The first release: web requests from your own machine, for links you sign.
 - **A secret made on first run**, 43 characters, saved readable by you only. A secret under 32 bytes is refused, from `RELAY_SECRET` or the file.
 - **Public https targets only.** A private, loopback or link-local address is refused, whether the link, a DNS answer, a redirect or a playlist entry leads there.
 - **`proteus --help` and `proteus --version`.**
-- **`cargo install proteus-relay`**, or a build for macOS or Linux from the release page.
+- **A build for macOS or Linux** from the release page, or `cargo install --git https://github.com/miraclx/proteus`.

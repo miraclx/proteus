@@ -6,9 +6,9 @@ Proteus fetches any link you sign, from wherever it runs.
 
 ## Install
 
-    cargo install proteus-relay
+Download a build for macOS or Linux from [Releases](https://github.com/miraclx/proteus/releases), or build it with Rust:
 
-Or download a build for macOS or Linux from [Releases](https://github.com/miraclx/proteus/releases).
+    cargo install --git https://github.com/miraclx/proteus
 
 ## Use it
 
