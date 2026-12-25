@@ -1,13 +1,13 @@
 [
   {
-    "secret": "proteus-example-secret",
+    "secret": "example-secret-for-the-proteus-test-vectors",
     "payload": "{\"u\":\"https://example.com/clip.mp4\",\"m\":\"GET\",\"exp\":4102444800}",
-    "capability": "eyJ1IjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9jbGlwLm1wNCIsIm0iOiJHRVQiLCJleHAiOjQxMDI0NDQ4MDB9.ZYM0OcTJh9uMD33qB_HqlHD3q0_QYNHjcsp8-Dn4Rl8"
+    "capability": "eyJ1IjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9jbGlwLm1wNCIsIm0iOiJHRVQiLCJleHAiOjQxMDI0NDQ4MDB9.bwn2E4rex6j878V4IuLLDE4SP63fMBK7PJVM0USTA5Q"
   },
   {
-    "secret": "proteus-example-secret",
+    "secret": "example-secret-for-the-proteus-test-vectors",
     "body": "{\"query\":\"example\"}",
     "payload": "{\"u\":\"https://example.com/search\",\"m\":\"POST\",\"b\":\"OOdiz61jGTMitUdLwsbt-4vrK6E5H3lpUfmiVbnRZZ0\",\"exp\":4102444800}",
-    "capability": "eyJ1IjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9zZWFyY2giLCJtIjoiUE9TVCIsImIiOiJPT2RpejYxakdUTWl0VWRMd3NidC00dnJLNkU1SDNscFVmbWlWYm5SWlowIiwiZXhwIjo0MTAyNDQ0ODAwfQ.vKMOudIJbGnBjFVUhhdemWh-uCZZEcIKGUGyioMoz64"
+    "capability": "eyJ1IjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9zZWFyY2giLCJtIjoiUE9TVCIsImIiOiJPT2RpejYxakdUTWl0VWRMd3NidC00dnJLNkU1SDNscFVmbWlWYm5SWlowIiwiZXhwIjo0MTAyNDQ0ODAwfQ.fy_5mhijV3K7aVB2pw1Lf_k1FonMN-8dJFFOWK8NpiQ"
   }
 ]

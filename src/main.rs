@@ -96,7 +96,7 @@ const ROUTE: &str = "proteus";
 
 /// What the node holds for the life of the process: the secret it verifies links with, and one client.
 struct Config {
-    secret: Zeroizing<Vec<u8>>,
+    secret: Secret,
     client: reqwest::Client,
 }
 
@@ -144,7 +144,7 @@ fn main() -> ExitCode {
 /// Load the secret, listen locally, open the tunnel unless it is turned off, and serve until Ctrl-C.
 async fn run() -> eyre::Result<()> {
     let port = port()?;
-    let secret = load_secret()?;
+    let secret = Secret::load()?;
     let cfg = Arc::new(Config {
         secret,
         client: upstream_client()?,
@@ -233,51 +233,118 @@ async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// The secret the signer and this node both hold: RELAY_SECRET if set, otherwise the one saved in the config
-/// file, generated and printed once on first run so the operator can hand it to the signer.
-fn load_secret() -> eyre::Result<Zeroizing<Vec<u8>>> {
-    if let Some(env) = std::env::var_os("RELAY_SECRET").filter(|env| !env.is_empty()) {
-        println!("your secret   from RELAY_SECRET");
-        return Ok(Zeroizing::new(env.into_encoded_bytes()));
-    }
-    let path = secret_path()?;
-    match std::fs::read(&path) {
-        Ok(saved) => {
-            let saved = Zeroizing::new(saved);
-            let saved = saved.trim_ascii();
-            if !saved.is_empty() {
-                println!("your secret   saved in {}", shown(&path));
-                return Ok(Zeroizing::new(saved.to_vec()));
-            }
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        // Any other failure stops here: making a new secret would silently break every signer holding the old one.
-        Err(error) => {
-            return Err(error)
-                .wrap_err_with(|| format!("could not read the secret in {}", shown(&path)))
-        }
-    }
-    let secret = new_secret()?;
-    save_secret(&path, &secret).wrap_err_with(|| {
-        format!(
-            "could not save the secret to {} (set RELAY_SECRET instead)",
-            shown(&path)
-        )
-    })?;
-    println!(
-        "your secret   {}   (saved to {})",
-        secret.as_str(),
-        shown(&path)
-    );
-    Ok(Zeroizing::new(secret.as_bytes().to_vec()))
+/// The key links are signed with, held by this machine and by whoever signs links for it. It is at least
+/// [`Secret::MIN_LEN`] bytes, so a short, guessable secret never reaches the verifier.
+struct Secret(Zeroizing<Vec<u8>>);
+
+/// Why a secret was refused.
+#[derive(thiserror::Error, Debug, PartialEq, Eq)]
+enum WeakSecret {
+    #[error("is {0} bytes, and a secret needs at least {min}", min = Secret::MIN_LEN)]
+    TooShort(usize),
+    #[error("starts or ends with whitespace")]
+    Padded,
 }
 
-/// Thirty-two random bytes as one url-safe string.
-fn new_secret() -> eyre::Result<Zeroizing<String>> {
-    let mut bytes = Zeroizing::new([0u8; 32]);
-    getrandom::fill(bytes.as_mut_slice())
-        .map_err(|error| eyre::eyre!("the system random source failed: {error}"))?;
-    Ok(Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes.as_slice())))
+impl Secret {
+    /// The shortest secret Proteus accepts. The one it makes is 43 characters; `openssl rand -base64 32` gives 44.
+    const MIN_LEN: usize = 32;
+
+    /// RELAY_SECRET if set, otherwise the one saved in the config file, generated and printed once on first run so
+    /// the operator can hand it to the signer.
+    fn load() -> eyre::Result<Self> {
+        if let Some(env) = std::env::var_os("RELAY_SECRET").filter(|env| !env.is_empty()) {
+            let secret = Self::parse(Zeroizing::new(env.into_encoded_bytes())).map_err(|weak| {
+                let fix = match weak {
+                    WeakSecret::TooShort(_) => "`openssl rand -base64 32` makes one",
+                    WeakSecret::Padded => {
+                        "remove it, so Proteus and your signer hold the same secret"
+                    }
+                };
+                eyre::eyre!("RELAY_SECRET {weak} ({fix})")
+            })?;
+            println!("your secret   from RELAY_SECRET");
+            return Ok(secret);
+        }
+        let path = secret_path()?;
+        match std::fs::read(&path) {
+            Ok(saved) => {
+                let saved = Zeroizing::new(saved);
+                let saved = Zeroizing::new(saved.trim_ascii().to_vec());
+                if !saved.is_empty() {
+                    let secret = Self::parse(saved).map_err(|weak| {
+                        eyre::eyre!(
+                            "the secret in {} {weak} (delete the file to make a new one, or set RELAY_SECRET)",
+                            shown(&path)
+                        )
+                    })?;
+                    println!("your secret   saved in {}", shown(&path));
+                    return Ok(secret);
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            // Any other failure stops here: making a new secret would silently break every signer holding the old one.
+            Err(error) => {
+                return Err(error)
+                    .wrap_err_with(|| format!("could not read the secret in {}", shown(&path)))
+            }
+        }
+        let made = Self::generate()?;
+        save_secret(&path, &made).wrap_err_with(|| {
+            format!(
+                "could not save the secret to {} (set RELAY_SECRET instead)",
+                shown(&path)
+            )
+        })?;
+        println!(
+            "your secret   {}   (saved to {})",
+            made.as_str(),
+            shown(&path)
+        );
+        Ok(Self(Zeroizing::new(made.as_bytes().to_vec())))
+    }
+
+    /// The secret in these bytes, refused when it is short or carries whitespace a signer would not copy.
+    fn parse(bytes: Zeroizing<Vec<u8>>) -> Result<Self, WeakSecret> {
+        if bytes.trim_ascii().len() != bytes.len() {
+            return Err(WeakSecret::Padded);
+        }
+        if bytes.len() < Self::MIN_LEN {
+            return Err(WeakSecret::TooShort(bytes.len()));
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Thirty-two random bytes as one url-safe string of 43 characters.
+    fn generate() -> eyre::Result<Zeroizing<String>> {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        getrandom::fill(bytes.as_mut_slice())
+            .map_err(|error| eyre::eyre!("the system random source failed: {error}"))?;
+        Ok(Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes.as_slice())))
+    }
+
+    /// Verify the HMAC, then parse the signed body into a capability. The signature is checked in constant time and
+    /// before anything in the body is read; nothing here panics on input.
+    fn open(&self, link: &str) -> Result<Capability, Denied> {
+        let (body, sig) = link
+            .rsplit_once('.')
+            .filter(|(body, _)| !body.is_empty())
+            .ok_or(Denied::Malformed)?;
+        let sig = URL_SAFE_NO_PAD.decode(sig).map_err(|_| Denied::Malformed)?;
+        let mut mac = self.mac();
+        mac.update(body.as_bytes());
+        mac.verify_slice(&sig).map_err(|_| Denied::BadSignature)?;
+
+        let json = URL_SAFE_NO_PAD
+            .decode(body)
+            .map_err(|_| Denied::BadPayload)?;
+        let claim: Claim = serde_json::from_slice(&json).map_err(|_| Denied::BadPayload)?;
+        claim.into_capability()
+    }
+
+    fn mac(&self) -> Hmac<sha2::Sha256> {
+        Hmac::new_from_slice(&self.0).expect("hmac accepts a key of any length")
+    }
 }
 
 /// Write the secret readable by this user only, from the moment the file exists.
@@ -338,7 +405,7 @@ async fn relay(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let cap = match open(&cfg.secret, &link) {
+    let cap = match cfg.secret.open(&link) {
         Ok(cap) => cap,
         Err(denied) => {
             tracing::warn!(%method, reason = %denied, "refused");
@@ -600,26 +667,6 @@ impl Denied {
             | Denied::BadHeader => StatusCode::BAD_REQUEST,
         }
     }
-}
-
-/// Verify the HMAC, then parse the signed body into a capability. The signature is checked in constant time and
-/// before anything in the body is read; nothing here panics on input.
-fn open(secret: &[u8], link: &str) -> Result<Capability, Denied> {
-    let (body, sig) = link
-        .rsplit_once('.')
-        .filter(|(body, _)| !body.is_empty())
-        .ok_or(Denied::Malformed)?;
-    let sig = URL_SAFE_NO_PAD.decode(sig).map_err(|_| Denied::Malformed)?;
-    let mut mac =
-        Hmac::<sha2::Sha256>::new_from_slice(secret).expect("hmac accepts a key of any length");
-    mac.update(body.as_bytes());
-    mac.verify_slice(&sig).map_err(|_| Denied::BadSignature)?;
-
-    let json = URL_SAFE_NO_PAD
-        .decode(body)
-        .map_err(|_| Denied::BadPayload)?;
-    let claim: Claim = serde_json::from_slice(&json).map_err(|_| Denied::BadPayload)?;
-    claim.into_capability()
 }
 
 /// The signed body of a link, exactly as the signer writes it.

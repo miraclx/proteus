@@ -155,7 +155,7 @@ Proteus passes the target's answer through. When it refuses, the body is one lin
 
 | variable | effect |
 | -------- | ------ |
-| `RELAY_SECRET` | the secret to use; without it, Proteus uses `$XDG_CONFIG_HOME/proteus/secret` (`~/.config/proteus/secret`) and makes one there on first run |
+| `RELAY_SECRET` | the secret to use, at least 32 bytes (`openssl rand -base64 32` makes one); without it, Proteus uses `$XDG_CONFIG_HOME/proteus/secret` (`~/.config/proteus/secret`) and makes one there on first run |
 | `PROTEUS_TUNNEL=off` | serve on `127.0.0.1` with no tunnel, to put your own in front |
 | `PORT` | the local port, `8787` by default |
 | `RUST_LOG` | log detail, `info` by default; logs go to stderr and name each target's host and path, never its query |
