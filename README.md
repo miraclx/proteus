@@ -8,7 +8,7 @@ Proteus fetches any link you sign, from wherever it runs.
 
     cargo install proteus-relay
 
-It runs on macOS and Linux.
+Or download a build for macOS or Linux from [Releases](https://github.com/miraclx/proteus/releases).
 
 ## Use it
 
@@ -41,7 +41,7 @@ $ curl "$link"
 
 Same server, same question, and the website now sees the Proteus machine.
 
-Some sites also want a header your app can’t send. Sign it into the link and Proteus sends it:
+Some sites also want a header your app can't send. Sign it into the link and Proteus sends it:
 
 ```js
 const link = `${url}/s/${sign(secret, { u: "https://httpbin.org/headers", h: { Referer: "https://player.example/" } })}`;
@@ -68,6 +68,29 @@ const clip = `${url}/s/${sign(secret, { u: "https://httpbin.org/range/1024" })}`
 $ curl -s -r 0-99 -o /dev/null -w '%{http_code} %{size_download}\n' "$clip"
 206 100
 ```
+
+## Stream a whole playlist
+
+Sign an HLS playlist and the stream plays through Proteus, every variant and segment of it. Proteus signs each entry
+in the playlist as a link of its own:
+
+```js
+const stream = `${url}/s/${sign(secret, { u: "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8" })}/stream.m3u8`;
+```
+
+```
+$ ffprobe -v error -select_streams v -show_entries stream=height -of csv=p=0 "$stream" | grep . | sort -nu
+184
+288
+480
+720
+1080
+```
+
+The `/stream.m3u8` on the end is a [name](#links) for players that look for an extension.
+
+A DASH manifest passes through unchanged, so its segments load from their own host. When a player needs Proteus for
+every request, relay the stream's HLS or MP4 form.
 
 ## Why a link
 
@@ -120,6 +143,9 @@ export function sign(secret, claim) {
 
 Any language reproduces [`vectors/capability.json`](vectors/capability.json), which the tests assert.
 
+A link may end in `/<name>`, such as `<url>/s/<body>.<sig>/video.m3u8`. Proteus ignores the name; it is there for
+players that pick a format by the extension.
+
 A body is signed by its hash. This link runs this one search and nothing else:
 
 ```js
@@ -128,10 +154,14 @@ const search = sign(secret, { u: "https://api.example/search", m: "POST", b: sha
 await fetch(`${url}/s/${search}`, { method: "POST", body });
 ```
 
+Proteus sends the target the caller's `Range`, `If-Range` and `Accept`, its `Accept-Encoding` cut to gzip, and for
+methods other than `GET` and `HEAD` the body and its `Content-Type`. A header the link signs wins over the caller's. A
+link can't sign `Connection`, `Content-Length`, `Transfer-Encoding` or another header that describes the connection.
+The target's response headers come back as sent, except `Set-Cookie`, `Alt-Svc` and hop-by-hop headers.
 
-Proteus sends the target the caller's `Range`, `If-Range`, `Accept` and `Accept-Encoding`, plus the body and its
-`Content-Type` for methods other than `GET` and `HEAD`. A header the link signs wins over the caller's. The target's
-response headers come back as sent, except `Set-Cookie`, `Alt-Svc` and hop-by-hop headers.
+An HLS playlist, served as `application/vnd.apple.mpegurl` or `audio/mpegurl` or at a path ending in `.m3u8`, comes back
+with each http and https entry replaced by a link Proteus signs: a `GET` of that entry with the playlist link's headers
+and `exp`. An entry on another host goes without `Cookie`, `Authorization` and `Proxy-Authorization`.
 
 ### Answers
 
@@ -139,7 +169,7 @@ Proteus passes the target's answer through. When it refuses, the body is one lin
 
 | status | body | when |
 | ------ | ---- | ---- |
-| 400 | `malformed`, `bad payload`, `no target`, `bad method`, `bad header`, `body unreadable` | the link or body can't be read |
+| 400 | `malformed`, `bad payload`, `no target`, `bad method`, `bad header`, `body unreadable` | the link or body can't be read, or the link signs a header it can't |
 | 403 | `bad signature` | the link was signed with another secret |
 | 403 | `expired` | the link is past its `exp` |
 | 403 | `target not allowed` | the target is a private, loopback or link-local address, named in the link, returned by DNS, or reached by a redirect |

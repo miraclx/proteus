@@ -2,8 +2,9 @@
 //!
 //! A link names its target, methods, headers and expiry, signed with HMAC-SHA256 under a secret this machine shares
 //! with the signer. Proteus checks the signature, fetches the target from this machine, and streams the response back,
-//! Range requests included. It fetches public https addresses only: a private, loopback or link-local address is
-//! refused whether the link names it, a DNS answer points at it, or a redirect leads to it.
+//! Range requests included; an HLS playlist comes back with each entry signed as a link of its own. It fetches public
+//! https addresses only: a private, loopback or link-local address is refused whether the link names it, a DNS answer
+//! points at it, a redirect leads to it, or a playlist lists it.
 
 use core::error::Error as StdError;
 use core::fmt;
