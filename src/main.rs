@@ -699,12 +699,18 @@ fn parse_body_hash(b: &str) -> Result<[u8; 32], Denied> {
     bytes.try_into().map_err(|_| Denied::BadPayload)
 }
 
-/// The signed headers as a header map, refusing any name or value HTTP cannot carry.
+/// The signed headers as a header map, refusing any name or value HTTP cannot carry. A value goes out byte for byte
+/// as fetch sends one: each character up to U+00FF as that single byte (Latin-1), so a signed `\u00a0` reaches the
+/// target as 0xA0, the way MovieBox's site sends it. A character above U+00FF, or a control byte, is refused.
 fn parse_headers(h: HashMap<String, String>) -> Result<HeaderMap, Denied> {
     let mut headers = HeaderMap::with_capacity(h.len());
     for (name, value) in h {
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| Denied::BadHeader)?;
-        let value = HeaderValue::from_str(&value).map_err(|_| Denied::BadHeader)?;
+        let bytes = value
+            .chars()
+            .map(|ch| u8::try_from(u32::from(ch)).map_err(|_| Denied::BadHeader))
+            .collect::<Result<Vec<u8>, _>>()?;
+        let value = HeaderValue::from_bytes(&bytes).map_err(|_| Denied::BadHeader)?;
         headers.append(name, value);
     }
     Ok(headers)

@@ -2,6 +2,11 @@
 
 All notable changes to Proteus, newest first.
 
+## Unreleased
+
+- **Header values travel byte for byte.** A signed header value's characters up to U+00FF go out as single bytes, as browsers send them, so a site that wants a no-break space (0xA0) in a header gets it. Control characters and anything above U+00FF are still refused.
+- **The README leads with what Proteus does:** an IP check shows the request leaving from the Proteus machine.
+
 ## v0.1.0
 
 The first release: web requests from your own machine, for links you sign.

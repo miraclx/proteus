@@ -2,8 +2,7 @@
 
 _I am that I am not._
 
-Proteus makes web requests from a machine you own, so your servers can reach what their own IP can't. A blocked CDN
-plays, a region-locked API answers, and a host that wants a header your app can't send gets it.
+Proteus fetches any link you sign, from wherever it runs.
 
 ## Install
 
@@ -13,37 +12,85 @@ It runs on macOS and Linux.
 
 ## Use it
 
-Run it on a machine the target will answer, such as the computer at home. You get a URL and a secret:
+Ask a website who is calling. From your server:
+
+```
+$ curl https://api.ipify.org
+198.51.100.23
+```
+
+Start Proteus on another machine. It prints a URL and a secret:
 
 ```
 $ proteus
-your secret   Xq3vN8kTz0bW5mJr2Lc7Hy9Pd4Fs6Ag1Ue_Ko-iRwM8   (saved to ~/.config/proteus/secret)
+your secret   <a new random secret>   (saved to ~/.config/proteus/secret)
 your url      https://proteus.k3v9q2m7xh4d.opentunnel.xyz
 ```
 
-Sign a link for whatever your servers can't reach, with the [`sign`](#links) function below:
+Sign the same address with that secret, using the [`sign`](#links) function below, and open the link from your
+server:
 
 ```js
-const link = `${url}/s/${sign(secret, { u: "https://cdn.example/clip.mp4", h: { Referer: "https://player.example/" } })}`;
+const link = `${url}/s/${sign(secret, { u: "https://api.ipify.org" })}`;
 ```
 
-Open it. Proteus fetches `clip.mp4` from your machine, with the Referer the CDN wanted, and streams it back. It is a
-plain URL: open it in a browser, drop it in a video player, or `curl` it. Seeking works, because Range requests pass
-through:
+```
+$ curl "$link"
+203.0.113.7
+```
+
+Same server, same question, and the website now sees the Proteus machine.
+
+Some sites also want a header your app can’t send. Sign it into the link and Proteus sends it:
+
+```js
+const link = `${url}/s/${sign(secret, { u: "https://httpbin.org/headers", h: { Referer: "https://player.example/" } })}`;
+```
 
 ```
-$ curl -s -r 0-99 -o /dev/null -w '%{http_code} %{size_download}\n' "$link"
+$ curl "$link"
+{
+  "headers": {
+    "Accept": "*/*",
+    "Host": "httpbin.org",
+    "Referer": "https://player.example/"
+  }
+}
+```
+
+Range requests pass through, so a video player can seek. Ask for the first 100 bytes of a 1 KiB file:
+
+```js
+const clip = `${url}/s/${sign(secret, { u: "https://httpbin.org/range/1024" })}`;
+```
+
+```
+$ curl -s -r 0-99 -o /dev/null -w '%{http_code} %{size_download}\n' "$clip"
 206 100
 ```
 
-Different target? Sign another. The target rides in the link, so one Proteus serves anything you sign. Here `b` pins
-the body, so this link runs this one search:
+## Why a link
 
-```js
-const body = JSON.stringify({ q: "dune" });
-const search = sign(secret, { u: "https://api.example/search", m: "POST", b: sha256(body) });
-await fetch(`${url}/s/${search}`, { method: "POST", body });
+A link opens anywhere a URL goes. Video players, TV apps and webhook fields take a URL and nothing else, so a signed
+link works in all of them.
+
+Headers travel inside the link, so the app that opens it needs no way to set them.
+
+Each link is its own small permission: one target, the methods it names, and an optional time it stops. A `POST` to
+the `GET` link from above is turned away:
+
 ```
+$ curl -X POST "$clip"
+method not allowed
+```
+
+## Your URL
+
+The URL comes from [OpenTunnel](https://github.com/anomalyco/opentunnel) on first run and belongs to that machine. It
+stays the same across restarts and reinstalls, and changes only if `~/.local/share/opentunnel/proteus` is lost.
+
+Anyone can reach the URL, and only links signed with your secret get an answer. TLS ends on the machine running
+Proteus.
 
 ## Reference
 
@@ -72,6 +119,15 @@ export function sign(secret, claim) {
 ```
 
 Any language reproduces [`vectors/capability.json`](vectors/capability.json), which the tests assert.
+
+A body is signed by its hash. This link runs this one search and nothing else:
+
+```js
+const body = JSON.stringify({ q: "dune" });
+const search = sign(secret, { u: "https://api.example/search", m: "POST", b: sha256(body) });
+await fetch(`${url}/s/${search}`, { method: "POST", body });
+```
+
 
 Proteus sends the target the caller's `Range`, `If-Range`, `Accept` and `Accept-Encoding`, plus the body and its
 `Content-Type` for methods other than `GET` and `HEAD`. A header the link signs wins over the caller's. The target's
@@ -103,9 +159,6 @@ Proteus passes the target's answer through. When it refuses, the body is one lin
 | `PROTEUS_TUNNEL=off` | serve on `127.0.0.1` with no tunnel, to put your own in front |
 | `PORT` | the local port, `8787` by default |
 | `RUST_LOG` | log detail, `info` by default; logs go to stderr and name each target's host and path, never its query |
-
-The tunnel is [OpenTunnel](https://github.com/anomalyco/opentunnel). TLS ends on your machine, so the tunnel carries
-only encrypted bytes, and the URL stays the same across restarts.
 
 ## Contributing
 

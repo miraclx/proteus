@@ -130,6 +130,21 @@ fn signed_headers_are_kept() {
 }
 
 #[test]
+fn a_latin1_header_value_goes_out_as_single_bytes() {
+    let link = mint(
+        b"secret",
+        r#"{"u":"https://example.com/a","h":{"x-fetc-url":"h5sec\u00a0"}}"#,
+    );
+    let cap = open(b"secret", &link).unwrap();
+    assert_eq!(cap.headers["x-fetc-url"].as_bytes(), b"h5sec\xa0");
+    let link = mint(
+        b"secret",
+        r#"{"u":"https://example.com/a","h":{"x-name":"\u0100"}}"#,
+    );
+    assert_eq!(denied(b"secret", &link), Denied::BadHeader);
+}
+
+#[test]
 fn the_guard_refuses_private_loopback_and_non_https_targets() {
     let allowed = |url: &str| reachable(&url.parse().unwrap());
     assert!(allowed("https://example.com/x"));
