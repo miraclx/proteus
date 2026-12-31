@@ -2,7 +2,7 @@
 
 All notable changes to Proteus, newest first.
 
-## v0.3.1 (unreleased)
+## v0.3.1
 
 Typing `proteus` while it already runs tells you its URL, rather than an error.
 
