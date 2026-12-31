@@ -98,6 +98,37 @@ fn a_made_secret_is_accepted() {
     assert!(Secret::parse(Zeroizing::new(made.as_bytes().to_vec())).is_ok());
 }
 
+/// A secret file of the test's own that does not exist yet, under the system's temporary folder.
+fn scratch_secret(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("proteus-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir.join("proteus").join("secret")
+}
+
+#[test]
+fn a_new_secret_file_holds_the_secret_alone_and_loads_back() {
+    let path = scratch_secret("made");
+    let (made, from) = Secret::load_from(&path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), made.0.as_slice());
+    assert!(!made.0.ends_with(b"\n"));
+    let (loaded, again) = Secret::load_from(&path).unwrap();
+    assert_eq!(loaded.0.as_slice(), made.0.as_slice());
+    assert_eq!(again, from);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+}
+
+#[test]
+fn a_secret_file_ending_in_a_newline_still_loads_and_is_left_as_it_is() {
+    let path = scratch_secret("newline");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let saved = [SECRET, b"\n"].concat();
+    std::fs::write(&path, &saved).unwrap();
+    let (loaded, _) = Secret::load_from(&path).unwrap();
+    assert_eq!(loaded.0.as_slice(), SECRET);
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+}
+
 #[test]
 fn the_weak_secret_message_names_the_minimum() {
     assert_eq!(

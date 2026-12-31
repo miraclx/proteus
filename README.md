@@ -28,6 +28,16 @@ your secret   <a new random secret>   (saved to ~/.config/proteus/secret)
 your url      https://proteus.k3v9q2m7xh4d.opentunnel.xyz
 ```
 
+Run `proteus` again while it runs, say from a login item, and it shows the same URL and where the secret is saved, then
+exits:
+
+```
+$ proteus
+proteus is already running
+your url      https://proteus.k3v9q2m7xh4d.opentunnel.xyz
+your secret   saved in ~/.config/proteus/secret
+```
+
 Sign the same address with that secret, using the [`sign`](#links) function below, and open the link from your
 server:
 

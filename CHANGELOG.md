@@ -2,6 +2,14 @@
 
 All notable changes to Proteus, newest first.
 
+## v0.3.1 (unreleased)
+
+Typing `proteus` while it already runs tells you its URL, rather than an error.
+
+### Changed
+- **A second start shows the running one.** When a Proteus already holds the port, `proteus` prints `proteus is already running`, its URL and where its secret comes from, then exits 0. It never prints the secret. It asks over a socket in `~/.config/proteus` that only your user can open and the tunnel can’t reach. Something else on the port still gets an error that names it.
+- **The secret file holds the secret alone,** with no newline after it, so it copies as is. A file saved with a newline still loads, and is left as it is.
+
 ## v0.3.0
 
 One link relays a whole stream: sign the folder it lives in, and Proteus rewrites only the entries that would leave it.

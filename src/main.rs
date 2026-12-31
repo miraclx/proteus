@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -37,12 +37,14 @@ use zeroize::Zeroizing;
 
 use crate::entries::{Grant, Place, Referrer};
 use crate::manifest::Format;
+use crate::running::{Port, Running, Socket};
 
 mod dash;
 mod entries;
 mod folder;
 mod hls;
 mod manifest;
+mod running;
 
 #[cfg(test)]
 mod main_tests;
@@ -53,6 +55,7 @@ Make web requests from a machine you own, so your servers can reach what their o
 Usage: proteus
 
 Prints a url and a secret; links signed with the secret fetch from this machine.
+Run it again while it runs to see the url and where the secret is.
 
 Environment:
   RELAY_SECRET    the signing secret [default: saved in ~/.config/proteus/secret]
@@ -173,33 +176,43 @@ fn main() -> ExitCode {
     }
 }
 
-/// Load the secret, listen locally, open the tunnel unless it is turned off, and serve until Ctrl-C.
+/// Listen locally, load the secret, open the tunnel unless it is turned off, and serve until Ctrl-C. When a Proteus
+/// already holds the port, print its url and where its secret comes from instead, and stop.
 async fn run() -> eyre::Result<()> {
     let port = port()?;
-    let secret = Secret::load()?;
+    let socket = config_dir().map(|dir| running::socket_path(&dir, port));
+    let listener = match running::listen(port, socket.as_deref()).await? {
+        Port::Free(listener) => listener,
+        Port::Taken(running) => {
+            print!("{}", running.lines());
+            return Ok(());
+        }
+    };
+    let (secret, secret_from) = Secret::load()?;
     let cfg = Arc::new(Config {
         secret,
         client: upstream_client()?,
     });
+    // Bound before the tunnel opens, so a later start meanwhile learns a Proteus is starting.
+    let socket = socket.and_then(|path| {
+        Socket::bind(path)
+            .inspect_err(|error| tracing::warn!(%error, "a later start will not find this one"))
+            .ok()
+    });
 
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-        .await
-        .wrap_err_with(|| {
-            format!("could not listen on 127.0.0.1:{port} (set PORT to use another port)")
-        })?;
-
-    let mut tunnel = if tunnel_disabled() {
-        println!("your url      http://127.0.0.1:{port}");
-        None
+    let (mut tunnel, url) = if tunnel_disabled() {
+        (None, format!("http://127.0.0.1:{port}"))
     } else {
         let (tunnel, url) = open_tunnel(port).await?;
-        println!("your url      {url}");
-        Some(tunnel)
+        (Some(tunnel), url)
     };
+    println!("your url      {url}");
+    let running = Running { url, secret_from };
 
     tokio::select! {
         () = serve(listener, app(cfg), HEADER_TIMEOUT) => {}
         closed = tunnel_closed(tunnel.as_mut()) => closed?,
+        () = running::answer(socket.as_ref(), &running) => {}
         () = shutdown() => tracing::info!("shutting down"),
     }
     Ok(())
@@ -361,8 +374,8 @@ impl Secret {
     const MIN_LEN: usize = 32;
 
     /// RELAY_SECRET if set, otherwise the one saved in the config file, generated and printed once on first run so
-    /// the operator can hand it to the signer.
-    fn load() -> eyre::Result<Self> {
+    /// the operator can hand it to the signer. With it, where it comes from, as the start-up line words it.
+    fn load() -> eyre::Result<(Self, String)> {
         if let Some(env) = std::env::var_os("RELAY_SECRET").filter(|env| !env.is_empty()) {
             let secret = Self::parse(Zeroizing::new(env.into_encoded_bytes())).map_err(|weak| {
                 let fix = match weak {
@@ -373,11 +386,17 @@ impl Secret {
                 };
                 eyre::eyre!("RELAY_SECRET {weak} ({fix})")
             })?;
-            println!("your secret   from RELAY_SECRET");
-            return Ok(secret);
+            let from = "from RELAY_SECRET".to_string();
+            println!("your secret   {from}");
+            return Ok((secret, from));
         }
-        let path = secret_path()?;
-        match std::fs::read(&path) {
+        Self::load_from(&secret_path()?)
+    }
+
+    /// The secret saved at `path`, made and saved there when there is none.
+    fn load_from(path: &Path) -> eyre::Result<(Self, String)> {
+        let from = format!("saved in {}", shown(path));
+        match std::fs::read(path) {
             Ok(saved) => {
                 let saved = Zeroizing::new(saved);
                 let saved = Zeroizing::new(saved.trim_ascii().to_vec());
@@ -385,33 +404,33 @@ impl Secret {
                     let secret = Self::parse(saved).map_err(|weak| {
                         eyre::eyre!(
                             "the secret in {} {weak} (delete the file to make a new one, or set RELAY_SECRET)",
-                            shown(&path)
+                            shown(path)
                         )
                     })?;
-                    println!("your secret   saved in {}", shown(&path));
-                    return Ok(secret);
+                    println!("your secret   {from}");
+                    return Ok((secret, from));
                 }
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             // Any other failure stops here: making a new secret would silently break every signer holding the old one.
             Err(error) => {
                 return Err(error)
-                    .wrap_err_with(|| format!("could not read the secret in {}", shown(&path)))
+                    .wrap_err_with(|| format!("could not read the secret in {}", shown(path)))
             }
         }
         let made = Self::generate()?;
-        save_secret(&path, &made).wrap_err_with(|| {
+        save_secret(path, &made).wrap_err_with(|| {
             format!(
                 "could not save the secret to {} (set RELAY_SECRET instead)",
-                shown(&path)
+                shown(path)
             )
         })?;
         println!(
             "your secret   {}   (saved to {})",
             made.as_str(),
-            shown(&path)
+            shown(path)
         );
-        Ok(Self(Zeroizing::new(made.as_bytes().to_vec())))
+        Ok((Self(Zeroizing::new(made.as_bytes().to_vec())), from))
     }
 
     /// The secret in these bytes, refused when it is short or carries whitespace a signer would not copy.
@@ -470,8 +489,9 @@ impl Secret {
     }
 }
 
-/// Write the secret readable by this user only, from the moment the file exists.
-fn save_secret(path: &std::path::Path, secret: &str) -> std::io::Result<()> {
+/// Write the secret readable by this user only, from the moment the file exists, with no newline after it, so the
+/// file copies as the exact secret.
+fn save_secret(path: &Path, secret: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }
@@ -483,25 +503,27 @@ fn save_secret(path: &std::path::Path, secret: &str) -> std::io::Result<()> {
         .open(path)?;
     // `mode` applies only when the file is created; an existing empty file keeps its old bits otherwise.
     file.set_permissions(Permissions::from_mode(0o600))?;
-    writeln!(file, "{secret}")
+    file.write_all(secret.as_bytes())
 }
 
 /// Where the generated secret lives: $XDG_CONFIG_HOME/proteus/secret, else ~/.config/proteus/secret.
 fn secret_path() -> eyre::Result<PathBuf> {
+    config_dir().map(|dir| dir.join("secret")).ok_or_else(|| {
+        eyre::eyre!("no XDG_CONFIG_HOME or HOME to save the secret in (set RELAY_SECRET instead)")
+    })
+}
+
+/// Proteus's own folder: $XDG_CONFIG_HOME/proteus, else ~/.config/proteus.
+fn config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .ok_or_else(|| {
-            eyre::eyre!(
-                "no XDG_CONFIG_HOME or HOME to save the secret in (set RELAY_SECRET instead)"
-            )
-        })?;
-    Ok(base.join("proteus").join("secret"))
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(base.join("proteus"))
 }
 
 /// A path as the operator would type it, with the home directory shown as `~`.
-fn shown(path: &std::path::Path) -> String {
+fn shown(path: &Path) -> String {
     let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
     match home
         .as_deref()
